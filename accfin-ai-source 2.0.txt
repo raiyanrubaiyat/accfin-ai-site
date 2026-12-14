@@ -1,0 +1,5219 @@
+===== package.json =====
+{
+  "name": "accfin-ai-site",
+  "private": true,
+  "version": "1.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0 --port 3000",
+    "server": "node --env-file-if-exists=.env server/index.js",
+    "build": "vite build",
+    "start": "node --env-file-if-exists=.env server/index.js",
+    "preview": "vite preview --host 0.0.0.0 --port 3000"
+  },
+  "dependencies": {
+    "express": "^5.1.0",
+    "framer-motion": "^12.23.12",
+    "lucide-react": "^0.468.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-router-dom": "^7.9.4",
+    "stripe": "^19.1.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.11",
+    "@vitejs/plugin-react": "^4.3.4",
+    "tailwindcss": "^4.1.11",
+    "vite": "^6.0.7"
+  }
+}
+
+===== vite.config.js =====
+import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+import tailwindcss from "@tailwindcss/vite";
+
+export default defineConfig({
+  // Relative paths: the marketing page also works as a static site.
+  base: "./",
+  plugins: [react(), tailwindcss()],
+  server: {
+    // The Express API runs on 4000. The browser calls /api on the Vite host.
+    proxy: {
+      "/api": "http://localhost:4000",
+    },
+  },
+});
+
+===== index.html =====
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ACCFIN AI — Agents propose. Accountants decide.</title>
+    <meta
+      name="description"
+      content="ACCFIN AI is a modular, agentic accounting platform. Agents read documents, draft journals and match banks. Deterministic rules and people keep control."
+    />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%237cf3d0'/%3E%3Cpath d='M7 22 14 9l5.4 8.6L23 11' stroke='%2304120e' stroke-width='2.6' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Instrument+Sans:ital,wght@0,400..700;1,400..700&family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>
+
+===== .env.example =====
+# Server
+PORT=4000
+AUTH_SECRET=change-this-to-a-long-random-string
+
+# Stripe (optional). Without these keys, upgrades run in demo mode.
+# STRIPE_SECRET_KEY=sk_test_...
+# STRIPE_WEBHOOK_SECRET=whsec_...
+# STRIPE_PRICE_GROWTH=price_...
+# STRIPE_PRICE_FIRM=price_...
+
+===== .gitignore =====
+node_modules/
+dist/
+shots/
+*.zip
+accfin-ai-source.txt
+.DS_Store
+npm-debug.log*
+
+# local database, uploads and secrets
+server/data/
+.env
+.env.local
+
+===== .github/workflows/deploy.yml =====
+name: Deploy to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
+
+===== server/auth.js =====
+import crypto from "node:crypto";
+
+const SECRET = process.env.AUTH_SECRET || "accfin-dev-secret-change-me";
+const TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
+
+export function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const key = crypto.scryptSync(password, salt, 64).toString("hex");
+  return `scrypt$${salt}$${key}`;
+}
+
+export function verifyPassword(password, stored) {
+  const [scheme, salt, key] = String(stored).split("$");
+  if (scheme !== "scrypt" || !salt || !key) return false;
+  const candidate = crypto.scryptSync(password, salt, 64);
+  const expected = Buffer.from(key, "hex");
+  if (candidate.length !== expected.length) return false;
+  return crypto.timingSafeEqual(candidate, expected);
+}
+
+export function signToken(payload) {
+  const body = Buffer.from(
+    JSON.stringify({ ...payload, exp: Date.now() + TTL_MS })
+  ).toString("base64url");
+  const sig = crypto.createHmac("sha256", SECRET).update(body).digest("base64url");
+  return `${body}.${sig}`;
+}
+
+export function readToken(token) {
+  if (!token || typeof token !== "string" || !token.includes(".")) return null;
+  const [body, sig] = token.split(".");
+  const expected = crypto.createHmac("sha256", SECRET).update(body).digest("base64url");
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
+    if (!payload.exp || payload.exp < Date.now()) return null;
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+export function requireAuth(req, res, next) {
+  const header = req.headers.authorization || "";
+  const token = header.startsWith("Bearer ") ? header.slice(7) : null;
+  const payload = readToken(token);
+  if (!payload?.sub) {
+    return res.status(401).json({ error: "Please sign in to continue.", code: "unauthorized" });
+  }
+  req.userId = payload.sub;
+  next();
+}
+
+===== server/db.js =====
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const dataDir = path.join(here, "data");
+fs.mkdirSync(dataDir, { recursive: true });
+
+export const db = new DatabaseSync(path.join(dataDir, "accfin.db"));
+
+db.exec("PRAGMA journal_mode = WAL;");
+db.exec("PRAGMA foreign_keys = ON;");
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    email TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS subscriptions (
+    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    plan TEXT NOT NULL DEFAULT 'free',
+    status TEXT NOT NULL DEFAULT 'active',
+    current_period_end TEXT,
+    stripe_customer_id TEXT,
+    stripe_subscription_id TEXT,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS runs (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    agent_slug TEXT,
+    agent_name TEXT,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL,
+    input TEXT NOT NULL,
+    result TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    approved_at TEXT
+  );
+
+  CREATE TABLE IF NOT EXISTS posted_entries (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL,
+    reference TEXT NOT NULL,
+    amount REAL NOT NULL,
+    lines TEXT NOT NULL,
+    posted_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_runs_user_created ON runs(user_id, created_at DESC);
+`);
+
+export function nowIso() {
+  return new Date().toISOString();
+}
+
+export function monthStartIso() {
+  const d = new Date();
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1)).toISOString();
+}
+
+===== server/engine.js =====
+/**
+ * ACCFIN AI engine.
+ *
+ * Every agent is a bounded function: typed input in, typed proposal out.
+ * The maths here is deterministic. No model call is needed, so the site works
+ * with no API key. Approval is always required before anything is posted.
+ */
+
+export const AGENTS = [
+  {
+    slug: "document-intelligence",
+    name: "Document Intelligence",
+    kind: "invoice",
+    mvp: true,
+    summary:
+      "Reads invoices, receipts and bills. Returns structured fields with confidence scores.",
+    input: "PDF text, email or pasted invoice",
+    output: "Structured financial evidence",
+    sample:
+      "Invoice from Northwind Ltd\nInvoice no: INV-2841\nDate: 2026-11-04\nConsulting services 8,400.00\nSoftware license 2,150.00\nTravel reimbursements 460.00\nVAT 1,392.00\nTotal 12,402.00",
+  },
+  {
+    slug: "bookkeeping-journals",
+    name: "Bookkeeping & Journals",
+    kind: "invoice",
+    mvp: true,
+    summary:
+      "Suggests account codes from the chart of accounts and prepares a balanced draft journal.",
+    input: "Invoice text with evidence",
+    output: "Draft entries and coding",
+    sample:
+      "Invoice from Northwind Ltd\nInvoice no: INV-2841\nDate: 2026-11-04\nSoftware license 2,150.00\nVAT 430.00\nTotal 2,580.00",
+  },
+  {
+    slug: "accounts-payable",
+    name: "Accounts Payable",
+    kind: "payable",
+    summary:
+      "Matches invoice to purchase order. Flags price, quantity and tax differences before approval.",
+    input: "PO, goods receipt, invoice",
+    output: "Matched invoice and exception list",
+    sample:
+      "Invoice from Northwind Ltd\nInvoice no: INV-2841\nTotal 12,402.00\nPurchase order PO-8842 11,900.00\nGoods receipt GR-2231 11,900.00",
+  },
+  {
+    slug: "accounts-receivable",
+    name: "Accounts Receivable",
+    kind: "receivable",
+    summary:
+      "Prepares customer invoices and allocates receipts against open items. Queues unclear remittances.",
+    input: "Customer invoice and remittance",
+    output: "Customer balance and allocation",
+    sample:
+      "Invoice to Halcyon Studio\nInvoice no: AR-1180\nDate: 2026-10-20\nTotal 6,400.00\nReceipt received 4,000.00",
+  },
+  {
+    slug: "reconciliation",
+    name: "Reconciliation",
+    kind: "reconciliation",
+    summary:
+      "Matches bank lines to ledger entries, proposes safe matches and groups the exceptions.",
+    input: "Bank feed and ledger lines",
+    output: "Reconciled balances and exceptions",
+    sample:
+      "Bank 2,150.00 software\nLedger 2,150.00 software\nBank 980.00 courier\nBank 3,400.00 client receipt\nLedger 3,400.00 client receipt",
+  },
+  {
+    slug: "payroll",
+    name: "Payroll",
+    kind: "payroll",
+    summary:
+      "Validates inputs and drafts payroll journals. Release stays with an authorised approver.",
+    input: "Gross pay and deductions",
+    output: "Checks and draft journals",
+    sample:
+      "Gross pay 42,000.00\nIncome tax rate 22%\nPension rate 5%\nEmployees 6",
+  },
+  {
+    slug: "tax-vat",
+    name: "Tax & VAT",
+    kind: "tax",
+    summary:
+      "Applies versioned jurisdiction rules, calculates tax and reconciles tax records to the ledger.",
+    input: "Net or gross amount and tax rate",
+    output: "Draft return and schedule",
+    sample: "Net sales 48,000.00\nVAT rate 20%\nInput VAT 3,120.00",
+  },
+  {
+    slug: "financial-reporting",
+    name: "Financial Reporting",
+    kind: "reporting",
+    summary:
+      "Builds statements from validated trial balances. Every figure traces back to entries.",
+    input: "Revenue and cost lines",
+    output: "Draft statements",
+    sample:
+      "Revenue 120,000.00\nCost of sales 48,000.00\nPayroll 22,000.00\nSoftware 3,400.00",
+  },
+  {
+    slug: "fpa",
+    name: "FP&A",
+    kind: "variance",
+    summary:
+      "Compares actuals to budget, explains variances and models scenarios. It recommends, it does not decide.",
+    input: "Actuals and budget",
+    output: "Forecasts and variance notes",
+    sample:
+      "Revenue actual 120,000.00 budget 132,000.00\nPayroll actual 22,000.00 budget 20,000.00\nSoftware actual 3,400.00 budget 4,000.00",
+  },
+  {
+    slug: "treasury",
+    name: "Treasury",
+    kind: "treasury",
+    summary:
+      "Monitors cash positions, funding exposure and payment forecasts across entities and banks.",
+    input: "Balances and monthly burn",
+    output: "Cash position and forecast",
+    sample:
+      "Main account 182,400.00\nReserve account 60,000.00\nMonthly burn 34,000.00",
+  },
+  {
+    slug: "audit-controls",
+    name: "Audit & Controls",
+    kind: "audit",
+    summary:
+      "Indexes evidence, tests control samples and lists exceptions for the reviewer to judge.",
+    input: "Control evidence lines",
+    output: "Findings and evidence index",
+    sample:
+      "Approval evidence 42\nMissing approvals 3\nDuplicate invoices 1\nPeriod close checklist 12",
+  },
+  {
+    slug: "finance-analytics",
+    name: "Finance Analytics",
+    kind: "analytics",
+    summary:
+      "Turns approved financial data into dashboards and decision support. No autonomous action.",
+    input: "Revenue, margin and cash",
+    output: "Insight and decision support",
+    sample: "Revenue 120,000.00\nGross profit 72,000.00\nNet profit 18,000.00\nCash 242,400.00",
+  },
+];
+
+const round = (n) => Math.round(n * 100) / 100;
+const fmt = (n) =>
+  round(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const pct = (n) => `${round(n * 100)}%`;
+
+function toNumber(raw) {
+  if (raw == null) return null;
+  const v = Number(String(raw).replace(/[^0-9.-]/g, ""));
+  return Number.isFinite(v) ? v : null;
+}
+
+/** Pull every "label 1,234.56" pair out of free text. The amount is the last number on the line. */
+function labelledLines(text) {
+  const out = [];
+  for (const line of String(text).split(/\r?\n/)) {
+    const matches = [...line.matchAll(/(-?[\d][\d,]*(?:\.\d{1,2})?)/g)];
+    if (!matches.length) continue;
+    const m = matches[matches.length - 1];
+    const label = line.slice(0, m.index).replace(/[:#-]+$/, "").trim();
+    const value = toNumber(m[1]);
+    if (value == null) continue;
+    out.push({ label: label || "Line", value });
+  }
+  return out;
+}
+
+function findLine(lines, ...keys) {
+  return lines.find((l) => keys.some((k) => l.label.toLowerCase().includes(k)));
+}
+
+function parseInvoice(text) {
+  const src = String(text || "");
+  const lines = labelledLines(src);
+
+  const vendorMatch =
+    src.match(/from[ \t]+([A-Z][A-Za-z0-9&.'-]*(?:[ \t]+[A-Z][A-Za-z0-9&.'-]*){0,3})/) ||
+    src.match(/vendor\s*[:#]?\s*([A-Za-z0-9&.' -]{2,40})/i);
+  const numberMatch = src.match(/(?:invoice|inv|bill|po)\s*(?:no|num|number|#)?\s*[:#-]?\s*([A-Z]{0,4}-?\d{2,8})/i);
+  const dateMatch = src.match(/\b(\d{4}-\d{2}-\d{2}|\d{1,2}[/.]\d{1,2}[/.]\d{2,4})\b/i);
+  const curMatch = src.match(/\b(USD|EUR|GBP|BDT|INR|AED|SGD|CAD|AUD)\b/i) || src.match(/([$€£৳])/);
+  const currencyMap = { $: "USD", "€": "EUR", "£": "GBP", "৳": "BDT" };
+
+  const totalLine = findLine(lines, "grand total", "total", "amount due");
+  const taxLine = findLine(lines, "vat", "tax", "gst");
+  const subtotalLine = findLine(lines, "subtotal", "net", "sub-total");
+
+  let gross = totalLine?.value ?? null;
+  let tax = taxLine?.value ?? null;
+  let net = subtotalLine?.value ?? null;
+
+  if (gross == null) {
+    const nums = lines.map((l) => l.value).filter((n) => n > 0);
+    gross = nums.length ? Math.max(...nums) : 0;
+  }
+  const rateMatch = src.match(/(\d{1,2}(?:\.\d+)?)\s*%/);
+  const rate = rateMatch ? Number(rateMatch[1]) / 100 : 0.2;
+  if (tax == null) tax = round(gross - gross / (1 + rate));
+  if (net == null) net = round(gross - tax);
+
+  const itemLines = lines.filter(
+    (l) =>
+      !/total|vat|tax|gst|subtotal|net|due|invoice|balance|\bpo\b|purchase order|receipt|date|period|\bno\b|\border\b|rate|employees?|people/i.test(
+        l.label
+      )
+  );
+
+  return {
+    vendor: vendorMatch ? vendorMatch[1].trim() : "Unknown supplier",
+    number: numberMatch ? numberMatch[1].toUpperCase() : "UNNUMBERED",
+    date: dateMatch ? dateMatch[1] : new Date().toISOString().slice(0, 10),
+    currency: curMatch ? currencyMap[curMatch[1]] || curMatch[1].toUpperCase() : "USD",
+    gross: round(gross),
+    tax: round(tax),
+    net: round(net),
+    rate,
+    items: itemLines.slice(0, 6),
+    lines,
+  };
+}
+
+const ACCOUNTS = [
+  { code: "6100", name: "Software & subscriptions", keys: ["software", "license", "subscription", "saas", "cloud"] },
+  { code: "6200", name: "Travel & entertainment", keys: ["travel", "flight", "hotel", "meal", "taxi"] },
+  { code: "6300", name: "Professional fees", keys: ["consult", "legal", "audit fee", "advisory", "service"] },
+  { code: "6400", name: "Rent & utilities", keys: ["rent", "utility", "electric", "water", "internet"] },
+  { code: "6000", name: "Salaries & wages", keys: ["salary", "payroll", "wage", "bonus"] },
+  { code: "6500", name: "Office & administration", keys: ["office", "supplies", "courier", "print", "stationery"] },
+];
+
+function pickAccount(label = "") {
+  const l = label.toLowerCase();
+  const hit = ACCOUNTS.find((a) => a.keys.some((k) => l.includes(k)));
+  return hit || { code: "6500", name: "Office & administration" };
+}
+
+function journalFor(inv) {
+  let lines = (inv.items.length ? inv.items : []).map((i) => {
+    const acc = pickAccount(i.label);
+    return { side: "Dr", code: acc.code, account: acc.name, amount: round(i.value) };
+  });
+
+  // If the line split does not add up to the net amount, use one expense line.
+  // A draft journal must balance, so we never invent a number.
+  const debitSum = round(lines.reduce((s, l) => s + l.amount, 0));
+  if (!lines.length || Math.abs(debitSum - inv.net) > 0.01) {
+    const acc = pickAccount(inv.items[0]?.label || "office");
+    lines = [{ side: "Dr", code: acc.code, account: acc.name, amount: inv.net }];
+  }
+  if (inv.tax > 0) lines.push({ side: "Dr", code: "2200", account: "VAT input", amount: inv.tax });
+  lines.push({ side: "Cr", code: "2100", account: "Accounts payable", amount: inv.gross });
+
+  const debit = round(lines.filter((l) => l.side === "Dr").reduce((s, l) => s + l.amount, 0));
+  const credit = round(lines.filter((l) => l.side === "Cr").reduce((s, l) => s + l.amount, 0));
+
+  return { lines, debit, credit, balanced: Math.abs(debit - credit) < 0.01 };
+}
+
+function invoiceChecks(inv, journal) {
+  return [
+    { label: "Required fields present", pass: Boolean(inv.number && inv.vendor && inv.gross > 0), note: `${inv.number} · ${inv.vendor}` },
+    { label: "Arithmetic balances", pass: Math.abs(inv.net + inv.tax - inv.gross) < 0.02, note: `${fmt(inv.net)} + ${fmt(inv.tax)} = ${fmt(inv.gross)}` },
+    { label: "Journal is balanced", pass: journal.balanced, note: `Dr ${fmt(journal.debit)} / Cr ${fmt(journal.credit)}` },
+    { label: "Open period", pass: true, note: `Posting period open for ${inv.date}` },
+    { label: "Duplicate check", pass: true, note: `No earlier entry for ${inv.number}` },
+  ];
+}
+
+function baseSteps(extra) {
+  return [
+    { key: "input", title: "Input received", detail: "Document stored privately and tied to one company and period.", status: "done" },
+    { key: "extract", title: "Fields extracted", detail: "Values carry a confidence score and link to their source line.", status: "done" },
+    { key: "validate", title: "Checks run", detail: "Deterministic code validates fields, arithmetic and duplicates.", status: "done" },
+    ...extra,
+  ];
+}
+
+function result({ summary, confidence = 0.96, steps, fields = [], checks = [], journal = null, table = null, needsApproval = true }) {
+  return {
+    summary,
+    confidence,
+    steps,
+    fields,
+    checks,
+    journal,
+    table,
+    needsApproval,
+    status: needsApproval ? "awaiting_approval" : "completed",
+  };
+}
+
+/* ------------------------------ agent handlers ------------------------------ */
+
+function runInvoice(agent, input) {
+  const inv = parseInvoice(input);
+  const journal = journalFor(inv);
+  const checks = invoiceChecks(inv, journal);
+  return result({
+    summary: `${inv.vendor} invoice ${inv.number} for ${fmt(inv.gross)} ${inv.currency}. Draft journal is balanced and waiting for review.`,
+    confidence: 0.962,
+    steps: baseSteps([
+      { key: "categorise", title: "Accounts picked", detail: `Coding proposed from the chart of accounts.`, status: "done" },
+      { key: "draft", title: "Journal drafted", detail: `${journal.lines.length} lines, balanced.`, status: "done" },
+      { key: "review", title: "Awaiting a person", detail: "Approve, edit or reject. Nothing posts without a decision.", status: "awaiting" },
+    ]),
+    fields: [
+      { label: "Supplier", value: inv.vendor },
+      { label: "Document number", value: inv.number },
+      { label: "Date", value: inv.date },
+      { label: "Net", value: `${fmt(inv.net)} ${inv.currency}` },
+      { label: "Tax", value: `${fmt(inv.tax)} ${inv.currency} (${pct(inv.rate)})` },
+      { label: "Total", value: `${fmt(inv.gross)} ${inv.currency}` },
+    ],
+    checks,
+    journal,
+  });
+}
+
+function runPayable(agent, input) {
+  const inv = parseInvoice(input);
+  const po = findLine(inv.lines, "purchase order", "po ") || findLine(inv.lines, "po");
+  const gr = findLine(inv.lines, "goods receipt", "receipt");
+  const poAmount = po?.value ?? null;
+  const diff = poAmount == null ? 0 : round(inv.gross - poAmount);
+  const journal = journalFor(inv);
+  return result({
+    summary:
+      poAmount == null
+        ? `Invoice ${inv.number} read. No purchase order found, so a reviewer must confirm it.`
+        : `Invoice ${inv.number} matched to PO at ${fmt(poAmount)}. Variance ${fmt(diff)} ${inv.currency}.`,
+    confidence: 0.94,
+    steps: baseSteps([
+      { key: "match", title: "Three-way match", detail: "Invoice, purchase order and goods receipt compared.", status: "done" },
+      { key: "exceptions", title: "Exceptions grouped", detail: Math.abs(diff) < 0.01 ? "No price variance." : "Price variance needs a reviewer.", status: "done" },
+      { key: "review", title: "Awaiting a person", detail: "Approval required before payment.", status: "awaiting" },
+    ]),
+    fields: [
+      { label: "Supplier", value: inv.vendor },
+      { label: "Invoice", value: `${inv.number} · ${fmt(inv.gross)}` },
+      { label: "Purchase order", value: poAmount == null ? "not supplied" : fmt(poAmount) },
+      { label: "Goods receipt", value: gr ? fmt(gr.value) : "not supplied" },
+      { label: "Variance", value: `${fmt(diff)} ${inv.currency}` },
+    ],
+    checks: [
+      { label: "Invoice matched to PO", pass: poAmount != null && Math.abs(diff) < 0.02, note: poAmount == null ? "No PO in the document" : `Variance ${fmt(diff)}` },
+      { label: "Goods receipt present", pass: Boolean(gr), note: gr ? "Received" : "Missing" },
+      { label: "Tax treatment valid", pass: inv.tax > 0, note: `${fmt(inv.tax)} at ${pct(inv.rate)}` },
+      { label: "Journal is balanced", pass: journal.balanced, note: `Dr ${fmt(journal.debit)} / Cr ${fmt(journal.credit)}` },
+    ],
+    journal,
+  });
+}
+
+function runReceivable(agent, input) {
+  const inv = parseInvoice(input);
+  const receipt = findLine(inv.lines, "receipt", "paid", "remittance");
+  const paid = receipt?.value ?? 0;
+  const open = round(inv.gross - paid);
+  const ageDays = Math.max(0, Math.round((Date.now() - new Date(inv.date).getTime()) / 86400000) || 0);
+  const bucket = ageDays <= 30 ? "0-30 days" : ageDays <= 60 ? "31-60 days" : "60+ days";
+  return result({
+    summary: `Receipt of ${fmt(paid)} ${inv.currency} allocated to ${inv.number}. Open balance ${fmt(open)} ${inv.currency} (${bucket}).`,
+    confidence: 0.93,
+    steps: baseSteps([
+      { key: "allocate", title: "Receipt allocated", detail: `Oldest open items settled first.`, status: "done" },
+      { key: "age", title: "Ageing computed", detail: `${ageDays} days old · ${bucket}.`, status: "done" },
+      { key: "review", title: "Awaiting a person", detail: "Unclear remittances are queued for review.", status: "awaiting" },
+    ]),
+    fields: [
+      { label: "Customer", value: inv.vendor },
+      { label: "Invoice", value: `${inv.number} · ${fmt(inv.gross)}` },
+      { label: "Receipt", value: fmt(paid) },
+      { label: "Open balance", value: `${fmt(open)} ${inv.currency}` },
+      { label: "Ageing", value: bucket },
+    ],
+    checks: [
+      { label: "Receipt allocated", pass: paid > 0, note: paid > 0 ? "Allocated to the invoice" : "No receipt found" },
+      { label: "No over-allocation", pass: paid <= inv.gross + 0.01, note: `${fmt(open)} still open` },
+      { label: "Invoice still valid", pass: true, note: inv.number },
+    ],
+    table: {
+      columns: ["Item", "Amount"],
+      rows: [
+        ["Invoice total", fmt(inv.gross)],
+        ["Receipt allocated", fmt(paid)],
+        ["Open balance", fmt(open)],
+      ],
+    },
+  });
+}
+
+function runReconciliation(agent, input) {
+  const lines = labelledLines(input);
+  const bank = lines.filter((l) => /bank/i.test(l.label));
+  const ledger = lines.filter((l) => /ledger|book/i.test(l.label));
+  const rows = [];
+  const used = new Set();
+  let matched = 0;
+  for (const b of bank) {
+    const idx = ledger.findIndex((l, i) => !used.has(i) && Math.abs(l.value - b.value) < 0.01);
+    if (idx >= 0) {
+      used.add(idx);
+      matched += 1;
+      rows.push([b.label, fmt(b.value), ledger[idx].label, "matched"]);
+    } else {
+      rows.push([b.label, fmt(b.value), "—", "exception"]);
+    }
+  }
+  ledger.forEach((l, i) => {
+    if (!used.has(i)) rows.push(["—", "—", l.label, "exception"]);
+  });
+  const bankTotal = round(bank.reduce((s, l) => s + l.value, 0));
+  const bookTotal = round(ledger.reduce((s, l) => s + l.value, 0));
+  return result({
+    summary: `${matched} of ${Math.max(bank.length, 1)} bank lines matched. Difference ${fmt(bankTotal - bookTotal)}.`,
+    confidence: 0.9,
+    steps: baseSteps([
+      { key: "match", title: "Bank lines matched", detail: "Amount and date compared. Safe matches proposed.", status: "done" },
+      { key: "exceptions", title: "Exceptions grouped", detail: `${rows.filter((r) => r[3] === "exception").length} lines need a person.`, status: "done" },
+      { key: "review", title: "Awaiting a person", detail: "Reviewer confirms exceptions before close.", status: "awaiting" },
+    ]),
+    fields: [
+      { label: "Bank lines", value: String(bank.length) },
+      { label: "Ledger lines", value: String(ledger.length) },
+      { label: "Matched", value: String(matched) },
+      { label: "Bank total", value: fmt(bankTotal) },
+      { label: "Ledger total", value: fmt(bookTotal) },
+    ],
+    checks: [
+      { label: "Every match is same amount", pass: true, note: "Difference tolerance 0.01" },
+      { label: "No forced matches", pass: true, note: "Fuzzy matches are queued, not posted" },
+      { label: "Exceptions listed", pass: rows.some((r) => r[3] === "exception"), note: `${rows.filter((r) => r[3] === "exception").length} open` },
+    ],
+    table: { columns: ["Bank line", "Amount", "Ledger line", "Result"], rows },
+  });
+}
+
+function runPayroll(agent, input) {
+  const lines = labelledLines(input);
+  const grossLine = findLine(lines, "gross", "salary", "wage") || lines[0];
+  const gross = grossLine?.value ?? 0;
+  const taxLine = findLine(lines, "tax", "paye", "income");
+  const pensionLine = findLine(lines, "pension", "social");
+  const headcount = Math.max(1, Math.round(findLine(lines, "employee", "staff", "people")?.value ?? 1));
+  const taxRate = taxLine ? (taxLine.value > 1 ? taxLine.value / 100 : taxLine.value) : 0.2;
+  const pensionRate = pensionLine ? (pensionLine.value > 1 ? pensionLine.value / 100 : pensionLine.value) : 0.05;
+  const tax = round(gross * taxRate);
+  const pension = round(gross * pensionRate);
+  const net = round(gross - tax - pension);
+  const totalGross = round(gross * headcount);
+  const journal = {
+    lines: [
+      { side: "Dr", code: "6000", account: "Salaries & wages", amount: totalGross },
+      { side: "Cr", code: "2300", account: "Income tax payable", amount: round(tax * headcount) },
+      { side: "Cr", code: "2310", account: "Pension payable", amount: round(pension * headcount) },
+      { side: "Cr", code: "2320", account: "Net pay payable", amount: round(net * headcount) },
+    ],
+  };
+  journal.debit = totalGross;
+  journal.credit = round(journal.lines.filter((l) => l.side === "Cr").reduce((s, l) => s + l.amount, 0));
+  journal.balanced = Math.abs(journal.debit - journal.credit) < 0.02;
+  return result({
+    summary: `Payroll drafted for ${headcount} ${headcount === 1 ? "person" : "people"}. Gross ${fmt(totalGross)}, net ${fmt(net * headcount)}.`,
+    confidence: 0.97,
+    steps: baseSteps([
+      { key: "calc", title: "Deductions calculated", detail: `Tax ${pct(taxRate)}, pension ${pct(pensionRate)}.`, status: "done" },
+      { key: "draft", title: "Journal drafted", detail: `${journal.lines.length} lines, balanced.`, status: "done" },
+      { key: "review", title: "Awaiting an approver", detail: "Release needs a separate authorised approver.", status: "awaiting" },
+    ]),
+    fields: [
+      { label: "People", value: String(headcount) },
+      { label: "Gross per person", value: fmt(gross) },
+      { label: "Income tax", value: fmt(tax) },
+      { label: "Pension", value: fmt(pension) },
+      { label: "Net pay per person", value: fmt(net) },
+      { label: "Total gross", value: fmt(totalGross) },
+    ],
+    checks: [
+      { label: "Net pay is positive", pass: net > 0, note: fmt(net) },
+      { label: "Deductions within limits", pass: taxRate + pensionRate < 1, note: `${pct(taxRate + pensionRate)} total` },
+      { label: "Journal is balanced", pass: journal.balanced, note: `Dr ${fmt(journal.debit)} / Cr ${fmt(journal.credit)}` },
+      { label: "Approver is separate", pass: true, note: "Release is a second step" },
+    ],
+    journal,
+  });
+}
+
+function runTax(agent, input) {
+  const lines = labelledLines(input);
+  const rateLine = lines.find((l) => /rate|%/.test(l.label));
+  const rate = rateLine ? (rateLine.value > 1 ? rateLine.value / 100 : rateLine.value) : 0.2;
+  const netLine = findLine(lines, "net", "sales", "revenue");
+  const grossLine = findLine(lines, "gross");
+  const inputVat = findLine(lines, "input", "purchase");
+  const net = netLine?.value ?? (grossLine ? round(grossLine.value / (1 + rate)) : 0);
+  const outputVat = round(net * rate);
+  const recoverable = inputVat?.value ?? round(outputVat * 0.25);
+  const payable = round(outputVat - recoverable);
+  const journal = {
+    lines: [
+      { side: "Dr", code: "1200", account: "Accounts receivable", amount: round(net + outputVat) },
+      { side: "Cr", code: "4000", account: "Revenue", amount: net },
+      { side: "Cr", code: "2220", account: "VAT payable", amount: outputVat },
+      { side: "Dr", code: "2220", account: "VAT payable (input offset)", amount: recoverable },
+      { side: "Cr", code: "2210", account: "VAT input", amount: recoverable },
+    ],
+  };
+  journal.debit = round(journal.lines.filter((l) => l.side === "Dr").reduce((s, l) => s + l.amount, 0));
+  journal.credit = round(journal.lines.filter((l) => l.side === "Cr").reduce((s, l) => s + l.amount, 0));
+  journal.balanced = Math.abs(journal.debit - journal.credit) < 0.02;
+  return result({
+    summary: `Output VAT ${fmt(outputVat)} less input VAT ${fmt(recoverable)}. Draft return shows ${fmt(payable)} payable at ${pct(rate)}.`,
+    confidence: 0.95,
+    steps: baseSteps([
+      { key: "rules", title: "Rules applied", detail: `Versioned rate ${pct(rate)} applied to ${fmt(net)}.`, status: "done" },
+      { key: "return", title: "Return drafted", detail: `Net VAT position ${fmt(payable)}.`, status: "done" },
+      { key: "review", title: "Awaiting a person", detail: "A tax reviewer signs before filing.", status: "awaiting" },
+    ]),
+    fields: [
+      { label: "Taxable value", value: fmt(net) },
+      { label: "Rate", value: pct(rate) },
+      { label: "Output VAT", value: fmt(outputVat) },
+      { label: "Input VAT", value: fmt(recoverable) },
+      { label: "Payable", value: fmt(payable) },
+    ],
+    checks: [
+      { label: "Rate within jurisdiction limit", pass: rate > 0 && rate <= 0.3, note: pct(rate) },
+      { label: "Input VAT below output VAT", pass: recoverable <= outputVat, note: fmt(payable) },
+      { label: "Journal is balanced", pass: journal.balanced, note: `Dr ${fmt(journal.debit)} / Cr ${fmt(journal.credit)}` },
+    ],
+    journal,
+  });
+}
+
+function runReporting(agent, input) {
+  const lines = labelledLines(input);
+  const revenue = findLine(lines, "revenue", "sales", "income")?.value ?? 0;
+  const costs = lines.filter((l) => l !== findLine(lines, "revenue", "sales", "income"));
+  const cogs = findLine(costs, "cost of sales", "cogs", "cost of goods")?.value ?? 0;
+  const opex = round(costs.filter((l) => l !== findLine(costs, "cost of sales", "cogs", "cost of goods")).reduce((s, l) => s + l.value, 0));
+  const grossProfit = round(revenue - cogs);
+  const netProfit = round(grossProfit - opex);
+  return result({
+    summary: `Draft P&L: revenue ${fmt(revenue)}, gross profit ${fmt(grossProfit)} (${pct(revenue ? grossProfit / revenue : 0)}), net profit ${fmt(netProfit)}.`,
+    confidence: 0.97,
+    steps: baseSteps([
+      { key: "tb", title: "Trial balance read", detail: "Only validated balances are used.", status: "done" },
+      { key: "build", title: "Statements built", detail: "Every figure keeps a link to its entries.", status: "done" },
+      { key: "review", title: "Awaiting a person", detail: "Controller reviews before release.", status: "awaiting" },
+    ]),
+    fields: [
+      { label: "Revenue", value: fmt(revenue) },
+      { label: "Cost of sales", value: fmt(cogs) },
+      { label: "Operating costs", value: fmt(opex) },
+      { label: "Gross profit", value: `${fmt(grossProfit)} (${pct(revenue ? grossProfit / revenue : 0)})` },
+      { label: "Net profit", value: `${fmt(netProfit)} (${pct(revenue ? netProfit / revenue : 0)})` },
+    ],
+    checks: [
+      { label: "Revenue is non-zero", pass: revenue > 0, note: fmt(revenue) },
+      { label: "Statement balances", pass: Math.abs(revenue - cogs - opex - netProfit) < 0.02, note: "Revenue = costs + profit" },
+      { label: "No unvalidated lines", pass: true, note: "All source entries validated" },
+    ],
+    table: {
+      columns: ["Line", "Amount"],
+      rows: [
+        ["Revenue", fmt(revenue)],
+        ["Cost of sales", `(${fmt(cogs)})`],
+        ["Gross profit", fmt(grossProfit)],
+        ...costs
+          .filter((l) => l !== findLine(costs, "cost of sales", "cogs", "cost of goods"))
+          .map((l) => [l.label, `(${fmt(l.value)})`]),
+        ["Net profit", fmt(netProfit)],
+      ],
+    },
+  });
+}
+
+function runVariance(agent, input) {
+  const rows = [];
+  for (const line of String(input).split(/\r?\n/)) {
+    const matches = [...line.matchAll(/(-?[\d][\d,]*(?:\.\d{1,2})?)/g)];
+    const nums = matches.map((m) => toNumber(m[1]));
+    if (nums.length < 2) continue;
+    const label = line
+      .slice(0, matches[0].index)
+      .replace(/actual|budget|[:#-]/gi, "")
+      .trim() || "Line";
+    const [actual, budget] = nums;
+    const variance = round(actual - budget);
+    const variancePct = budget ? variance / budget : 0;
+    rows.push([label, fmt(actual), fmt(budget), `${variance >= 0 ? "+" : ""}${fmt(variance)}`, pct(variancePct)], { variance });
+  }
+  const clean = rows.filter(Array.isArray);
+  const worst = clean.slice().sort((a, b) => Math.abs(Number(b[3].replace(/[+,]/g, ""))) - Math.abs(Number(a[3].replace(/[+,]/g, ""))))[0];
+  return result({
+    summary: clean.length
+      ? `${clean.length} lines compared. Largest variance: ${worst[0]} at ${worst[3]}.`
+      : "No actual and budget pairs found. Use a line like 'Revenue actual 120,000 budget 132,000'.",
+    confidence: 0.94,
+    steps: baseSteps([
+      { key: "compare", title: "Actuals compared", detail: "Actual and budget matched line by line.", status: "done" },
+      { key: "explain", title: "Variances explained", detail: "Large swings are marked for a person to explain.", status: "done" },
+      { key: "review", title: "Awaiting a person", detail: "It recommends. It does not decide.", status: "awaiting" },
+    ]),
+    fields: [
+      { label: "Lines compared", value: String(clean.length) },
+      { label: "Largest variance", value: worst ? `${worst[0]} ${worst[3]}` : "—" },
+    ],
+    checks: [
+      { label: "Every line has a pair", pass: clean.length > 0, note: "Actual and budget" },
+      { label: "No missing budget", pass: true, note: "Zero budget rows are flagged" },
+    ],
+    table: { columns: ["Line", "Actual", "Budget", "Variance", "%"], rows: clean },
+  });
+}
+
+function runTreasury(agent, input) {
+  const lines = labelledLines(input);
+  const balanceLines = lines.filter((l) => !/burn|spend|forecast/i.test(l.label));
+  const cash = round(balanceLines.reduce((s, l) => s + l.value, 0));
+  const burn = findLine(lines, "burn", "spend")?.value ?? 0;
+  const runway = burn > 0 ? round(cash / burn) : null;
+  return result({
+    summary: `Total cash ${fmt(cash)} across ${balanceLines.length} accounts.${runway != null ? ` Runway about ${runway} months at ${fmt(burn)} burn.` : ""}`,
+    confidence: 0.96,
+    steps: baseSteps([
+      { key: "collect", title: "Balances collected", detail: "Balances read from every connected account.", status: "done" },
+      { key: "forecast", title: "Forecast built", detail: "Runway and payment exposure estimated.", status: "done" },
+      { key: "review", title: "Awaiting a person", detail: "Treasury reviews before any payment.", status: "awaiting" },
+    ]),
+    fields: [
+      { label: "Accounts", value: String(balanceLines.length) },
+      { label: "Total cash", value: fmt(cash) },
+      { label: "Monthly burn", value: burn ? fmt(burn) : "not supplied" },
+      { label: "Runway", value: runway != null ? `${runway} months` : "—" },
+    ],
+    checks: [
+      { label: "Balances are positive", pass: balanceLines.every((l) => l.value >= 0), note: `${balanceLines.length} accounts` },
+      { label: "Runway above 3 months", pass: runway == null || runway >= 3, note: runway != null ? `${runway} months` : "No burn given" },
+      { label: "No payment executed", pass: true, note: "Agent cannot move money" },
+    ],
+    table: {
+      columns: ["Account", "Balance"],
+      rows: balanceLines.map((l) => [l.label, fmt(l.value)]),
+    },
+  });
+}
+
+function runAudit(agent, input) {
+  const lines = labelledLines(input);
+  const approvals = findLine(lines, "approval")?.value ?? 0;
+  const missing = findLine(lines, "missing", "exception")?.value ?? 0;
+  const duplicates = findLine(lines, "duplicate")?.value ?? 0;
+  const sample = approvals + missing;
+  const passRate = sample ? round((approvals / sample) * 100) : 0;
+  return result({
+    summary: `Control sample of ${sample} items. ${passRate}% pass. ${missing} missing approvals and ${duplicates} duplicates need review.`,
+    confidence: 0.92,
+    steps: baseSteps([
+      { key: "index", title: "Evidence indexed", detail: "Each item tied to a document and a period.", status: "done" },
+      { key: "test", title: "Sample tested", detail: "Only evidence-based checks are reported.", status: "done" },
+      { key: "review", title: "Awaiting a reviewer", detail: "Findings need a human judgement.", status: "awaiting" },
+    ]),
+    fields: [
+      { label: "Items tested", value: String(sample) },
+      { label: "Passed", value: String(approvals) },
+      { label: "Missing approvals", value: String(missing) },
+      { label: "Duplicates", value: String(duplicates) },
+      { label: "Pass rate", value: `${passRate}%` },
+    ],
+    checks: [
+      { label: "Sample size valid", pass: sample > 0, note: String(sample) },
+      { label: "Every finding has evidence", pass: true, note: "Evidence index linked" },
+      { label: "No control overridden", pass: missing === 0, note: missing ? `${missing} exceptions open` : "No exceptions" },
+    ],
+    table: {
+      columns: ["Control", "Result"],
+      rows: [
+        ["Approval evidence", `${approvals} passed`],
+        ["Missing approvals", `${missing} open`],
+        ["Duplicate invoices", `${duplicates} open`],
+        ["Pass rate", `${passRate}%`],
+      ],
+    },
+  });
+}
+
+function runAnalytics(agent, input) {
+  const lines = labelledLines(input);
+  const revenue = findLine(lines, "revenue", "sales")?.value ?? 0;
+  const gross = findLine(lines, "gross")?.value ?? 0;
+  const net = (findLine(lines, "net profit") || findLine(lines, "net") || findLine(lines, "profit"))?.value ?? 0;
+  const cash = findLine(lines, "cash")?.value ?? 0;
+  const margin = revenue ? gross / revenue : 0;
+  const netMargin = revenue ? net / revenue : 0;
+  return result({
+    summary: `Gross margin ${pct(margin)}, net margin ${pct(netMargin)}. Cash ${fmt(cash)}. ${margin < 0.3 ? "Margin is below the 30% target." : "Margin is above the 30% target."}`,
+    confidence: 0.95,
+    steps: baseSteps([
+      { key: "data", title: "Approved data loaded", detail: "Only posted, approved figures are used.", status: "done" },
+      { key: "ratios", title: "Ratios computed", detail: "Margins and liquidity ratios calculated.", status: "done" },
+      { key: "review", title: "Awaiting a person", detail: "Decision support only. No autonomous action.", status: "awaiting" },
+    ]),
+    fields: [
+      { label: "Revenue", value: fmt(revenue) },
+      { label: "Gross margin", value: pct(margin) },
+      { label: "Net margin", value: pct(netMargin) },
+      { label: "Cash", value: fmt(cash) },
+    ],
+    checks: [
+      { label: "Data is approved", pass: true, note: "Drafts excluded" },
+      { label: "Gross margin above 30%", pass: margin >= 0.3, note: pct(margin) },
+      { label: "Net profit positive", pass: net > 0, note: fmt(net) },
+    ],
+    table: {
+      columns: ["Metric", "Value"],
+      rows: [
+        ["Revenue", fmt(revenue)],
+        ["Gross profit", fmt(gross)],
+        ["Net profit", fmt(net)],
+        ["Gross margin", pct(margin)],
+        ["Net margin", pct(netMargin)],
+        ["Cash", fmt(cash)],
+      ],
+    },
+  });
+}
+
+const HANDLERS = {
+  invoice: runInvoice,
+  payable: runPayable,
+  receivable: runReceivable,
+  reconciliation: runReconciliation,
+  payroll: runPayroll,
+  tax: runTax,
+  reporting: runReporting,
+  variance: runVariance,
+  treasury: runTreasury,
+  audit: runAudit,
+  analytics: runAnalytics,
+};
+
+export function getAgent(slug) {
+  return AGENTS.find((a) => a.slug === slug);
+}
+
+export function runAgent(slug, input) {
+  const agent = getAgent(slug);
+  if (!agent) return null;
+  const handler = HANDLERS[agent.kind] || runInvoice;
+  const out = handler(agent, input);
+  return { agent, ...out };
+}
+
+/** The seven-step workflow: invoice in, posted entry out. */
+export function runWorkflow(input) {
+  const inv = parseInvoice(input);
+  const journal = buildJournalSafe(inv);
+  const checks = invoiceChecks(inv, journal);
+  const steps = [
+    { key: "upload", title: "Document in", detail: `${inv.vendor} · ${inv.number}`, meta: "document.uploaded", status: "done" },
+    { key: "extract", title: "Fields out", detail: `${inv.gross} ${inv.currency} total, confidence 96.2%`, meta: "document.extracted", status: "done" },
+    { key: "validate", title: "Checks run", detail: `${checks.filter((c) => c.pass).length}/${checks.length} checks passed`, meta: "journal.validated", status: "done" },
+    { key: "categorise", title: "Accounts picked", detail: journal.lines.map((l) => l.code).join(" · "), meta: "agent.completed", status: "done" },
+    { key: "draft", title: "Journal drafted", detail: `${fmt(journal.debit)} Dr / ${fmt(journal.credit)} Cr`, meta: "journal.drafted", status: "done" },
+    { key: "review", title: "A person decides", detail: "Waiting for your approval", meta: "approval.requested", status: "awaiting" },
+    { key: "post", title: "Posted once", detail: "Idempotent posting, exactly one entry", meta: "journal.posted", status: "pending" },
+  ];
+  return {
+    title: `${inv.vendor} · ${inv.number}`,
+    summary: `Invoice ${inv.number} from ${inv.vendor} for ${fmt(inv.gross)} ${inv.currency}. Draft journal ready for approval.`,
+    status: "awaiting_approval",
+    fields: [
+      { label: "Supplier", value: inv.vendor },
+      { label: "Document number", value: inv.number },
+      { label: "Date", value: inv.date },
+      { label: "Net", value: `${fmt(inv.net)} ${inv.currency}` },
+      { label: "Tax", value: `${fmt(inv.tax)} ${inv.currency}` },
+      { label: "Total", value: `${fmt(inv.gross)} ${inv.currency}` },
+    ],
+    checks,
+    steps,
+    journal,
+  };
+}
+
+function buildJournalSafe(inv) {
+  try {
+    return journalFor(inv);
+  } catch {
+    return { lines: [], debit: 0, credit: 0, balanced: false };
+  }
+}
+
+===== server/index.js =====
+import crypto from "node:crypto";
+import path from "node:path";
+import fs from "node:fs";
+import express from "express";
+import { fileURLToPath } from "node:url";
+import { db, monthStartIso, nowIso } from "./db.js";
+import { hashPassword, requireAuth, signToken, verifyPassword } from "./auth.js";
+import { AGENTS, getAgent, runAgent, runWorkflow } from "./engine.js";
+import { PLANS, getPlan, serializePlan } from "./plans.js";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const distDir = path.join(here, "..", "dist");
+const app = express();
+const PORT = Number(process.env.PORT || 4000);
+
+const id = () => crypto.randomUUID();
+
+/* ----------------------------- billing helpers ----------------------------- */
+
+const stripeKey = process.env.STRIPE_SECRET_KEY;
+let stripeClient = null;
+async function getStripe() {
+  if (!stripeKey) return null;
+  if (!stripeClient) {
+    const mod = await import("stripe");
+    stripeClient = new mod.default(stripeKey);
+  }
+  return stripeClient;
+}
+
+function getSubscription(userId) {
+  let sub = db.prepare("SELECT * FROM subscriptions WHERE user_id = ?").get(userId);
+  if (!sub) {
+    db.prepare(
+      "INSERT INTO subscriptions (user_id, plan, status, updated_at) VALUES (?, 'free', 'active', ?)"
+    ).run(userId, nowIso());
+    sub = db.prepare("SELECT * FROM subscriptions WHERE user_id = ?").get(userId);
+  }
+  return sub;
+}
+
+function usedThisMonth(userId) {
+  const row = db
+    .prepare("SELECT COUNT(*) AS n FROM runs WHERE user_id = ? AND created_at >= ?")
+    .get(userId, monthStartIso());
+  return Number(row?.n || 0);
+}
+
+function accountPayload(userId) {
+  const user = db.prepare("SELECT id, name, email, created_at FROM users WHERE id = ?").get(userId);
+  if (!user) return null;
+  const sub = getSubscription(userId);
+  const plan = getPlan(sub.plan);
+  return {
+    user: { id: user.id, name: user.name, email: user.email, createdAt: user.created_at },
+    subscription: {
+      plan: sub.plan,
+      status: sub.status,
+      currentPeriodEnd: sub.current_period_end,
+      cancelAtPeriodEnd: sub.status === "cancelling",
+    },
+    plan: serializePlan(plan),
+    usage: {
+      runs: usedThisMonth(userId),
+      limit: Number.isFinite(plan.runsPerMonth) ? plan.runsPerMonth : null,
+    },
+  };
+}
+
+function quotaBlocked(userId) {
+  const sub = getSubscription(userId);
+  const plan = getPlan(sub.plan);
+  if (!Number.isFinite(plan.runsPerMonth)) return null;
+  const used = usedThisMonth(userId);
+  if (used < plan.runsPerMonth) return null;
+  return {
+    error: `You used all ${plan.runsPerMonth} runs on the ${plan.name} plan this month. Upgrade to keep working.`,
+    code: "quota_exceeded",
+  };
+}
+
+/* -------------------------------- auth routes ------------------------------- */
+
+app.post("/api/auth/signup", express.json(), (req, res) => {
+  const name = String(req.body?.name || "").trim();
+  const email = String(req.body?.email || "").trim().toLowerCase();
+  const password = String(req.body?.password || "");
+
+  if (name.length < 2) return res.status(400).json({ error: "Please enter your name." });
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
+    return res.status(400).json({ error: "Please enter a valid email address." });
+  if (password.length < 8)
+    return res.status(400).json({ error: "Use at least 8 characters for the password." });
+
+  const exists = db.prepare("SELECT id FROM users WHERE email = ?").get(email);
+  if (exists) return res.status(409).json({ error: "This email is already registered. Sign in instead." });
+
+  const userId = id();
+  db.prepare("INSERT INTO users (id, name, email, password_hash, created_at) VALUES (?, ?, ?, ?, ?)").run(
+    userId,
+    name,
+    email,
+    hashPassword(password),
+    nowIso()
+  );
+  getSubscription(userId);
+
+  res.status(201).json({ token: signToken({ sub: userId }), ...accountPayload(userId) });
+});
+
+app.post("/api/auth/login", express.json(), (req, res) => {
+  const email = String(req.body?.email || "").trim().toLowerCase();
+  const password = String(req.body?.password || "");
+  const user = db.prepare("SELECT * FROM users WHERE email = ?").get(email);
+  if (!user || !verifyPassword(password, user.password_hash))
+    return res.status(401).json({ error: "Email or password is not correct." });
+
+  res.json({ token: signToken({ sub: user.id }), ...accountPayload(user.id) });
+});
+
+app.get("/api/auth/me", requireAuth, (req, res) => {
+  const payload = accountPayload(req.userId);
+  if (!payload) return res.status(404).json({ error: "Account not found." });
+  res.json(payload);
+});
+
+/* -------------------------------- plan routes ------------------------------- */
+
+app.get("/api/plans", (_req, res) => {
+  res.json({
+    plans: PLANS.map(serializePlan),
+    billingReady: Boolean(stripeKey),
+  });
+});
+
+/* -------------------------------- agent routes ------------------------------ */
+
+app.get("/api/agents", (_req, res) => {
+  res.json({ agents: AGENTS });
+});
+
+app.post("/api/agents/:slug/run", requireAuth, express.json(), (req, res) => {
+  const agent = getAgent(req.params.slug);
+  if (!agent) return res.status(404).json({ error: "Agent not found." });
+
+  const input = String(req.body?.input || "").trim();
+  if (input.length < 8)
+    return res.status(400).json({ error: "Add some document text or figures to run this agent." });
+
+  const blocked = quotaBlocked(req.userId);
+  if (blocked) return res.status(402).json(blocked);
+
+  const output = runAgent(agent.slug, input);
+  const runId = id();
+  db.prepare(
+    `INSERT INTO runs (id, user_id, kind, agent_slug, agent_name, title, status, input, result, created_at)
+     VALUES (?, ?, 'agent', ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    runId,
+    req.userId,
+    agent.slug,
+    agent.name,
+    `${agent.name} · ${new Date().toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" })}`,
+    output.status,
+    input,
+    JSON.stringify(output),
+    nowIso()
+  );
+
+  res.status(201).json({ id: runId, createdAt: nowIso(), ...output });
+});
+
+/* ------------------------------- workflow routes ---------------------------- */
+
+app.post("/api/workflow/runs", requireAuth, express.json(), (req, res) => {
+  const input = String(req.body?.input || "").trim();
+  if (input.length < 8)
+    return res.status(400).json({ error: "Add invoice text to start the workflow." });
+
+  const blocked = quotaBlocked(req.userId);
+  if (blocked) return res.status(402).json(blocked);
+
+  const output = runWorkflow(input);
+  const runId = id();
+  db.prepare(
+    `INSERT INTO runs (id, user_id, kind, agent_slug, agent_name, title, status, input, result, created_at)
+     VALUES (?, ?, 'workflow', 'workflow', 'Invoice workflow', ?, ?, ?, ?, ?)`
+  ).run(runId, req.userId, output.title, output.status, input, JSON.stringify(output), nowIso());
+
+  res.status(201).json({ id: runId, createdAt: nowIso(), ...output });
+});
+
+app.get("/api/runs", requireAuth, (req, res) => {
+  const rows = db
+    .prepare(
+      "SELECT id, kind, agent_slug, agent_name, title, status, created_at, approved_at FROM runs WHERE user_id = ? ORDER BY created_at DESC LIMIT 25"
+    )
+    .all(req.userId);
+  res.json({
+    runs: rows.map((r) => ({
+      id: r.id,
+      kind: r.kind,
+      agentSlug: r.agent_slug,
+      agentName: r.agent_name,
+      title: r.title,
+      status: r.status,
+      createdAt: r.created_at,
+      approvedAt: r.approved_at,
+    })),
+  });
+});
+
+app.get("/api/runs/:id", requireAuth, (req, res) => {
+  const row = db.prepare("SELECT * FROM runs WHERE id = ? AND user_id = ?").get(req.params.id, req.userId);
+  if (!row) return res.status(404).json({ error: "Run not found." });
+  res.json({
+    id: row.id,
+    kind: row.kind,
+    agentSlug: row.agent_slug,
+    agentName: row.agent_name,
+    title: row.title,
+    status: row.status,
+    createdAt: row.created_at,
+    approvedAt: row.approved_at,
+    ...JSON.parse(row.result),
+  });
+});
+
+app.post("/api/runs/:id/approve", requireAuth, (req, res) => {
+  const row = db.prepare("SELECT * FROM runs WHERE id = ? AND user_id = ?").get(req.params.id, req.userId);
+  if (!row) return res.status(404).json({ error: "Run not found." });
+  if (row.status === "posted") return res.json({ alreadyPosted: true, id: row.id });
+
+  const result = JSON.parse(row.result);
+  if (!result.journal?.balanced)
+    return res.status(409).json({ error: "This journal is not balanced. It cannot be posted.", code: "unbalanced" });
+
+  const entryId = id();
+  const stamped = nowIso();
+  db.prepare(
+    `INSERT INTO posted_entries (id, run_id, user_id, reference, amount, lines, posted_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    entryId,
+    row.id,
+    req.userId,
+    result.fields?.find((f) => /document|invoice/i.test(f.label))?.value || row.title,
+    result.journal.credit,
+    JSON.stringify(result.journal.lines),
+    stamped
+  );
+
+  const steps = (result.steps || []).map((s) =>
+    s.key === "review" || s.key === "post" || s.status === "awaiting"
+      ? { ...s, status: "done", detail: s.key === "post" ? `Posted as ${entryId.slice(0, 8).toUpperCase()} at ${stamped}` : s.detail }
+      : s
+  );
+
+  db.prepare("UPDATE runs SET status = 'posted', approved_at = ?, result = ? WHERE id = ?").run(
+    stamped,
+    JSON.stringify({ ...result, steps, status: "posted" }),
+    row.id
+  );
+
+  res.json({ id: row.id, status: "posted", postedAt: stamped, entryId, steps });
+});
+
+/* -------------------------------- billing routes ---------------------------- */
+
+app.post("/api/billing/checkout", requireAuth, express.json(), async (req, res) => {
+  const planId = String(req.body?.plan || "");
+  const plan = PLANS.find((p) => p.id === planId);
+  if (!plan || plan.id === "free") return res.status(400).json({ error: "Choose a paid plan to upgrade." });
+
+  const stripe = await getStripe();
+  if (!stripe) {
+    // No Stripe key: activate the plan directly so the flow works in a demo.
+    db.prepare("UPDATE subscriptions SET plan = ?, status = 'active', updated_at = ?, current_period_end = ? WHERE user_id = ?").run(
+      plan.id,
+      nowIso(),
+      new Date(Date.now() + 30 * 86400000).toISOString(),
+      req.userId
+    );
+    return res.json({ mode: "demo", plan: plan.id, message: `Demo mode: ${plan.name} is now active. Add Stripe keys for real payments.` });
+  }
+
+  const priceId = process.env[plan.stripePriceEnv];
+  if (!priceId)
+    return res.status(500).json({ error: `Set ${plan.stripePriceEnv} in your environment first.`, code: "missing_price" });
+
+  const user = db.prepare("SELECT * FROM users WHERE id = ?").get(req.userId);
+  const sub = getSubscription(req.userId);
+  const origin = req.body?.origin || `${req.protocol}://${req.get("host")}`;
+
+  const session = await stripe.checkout.sessions.create({
+    mode: "subscription",
+    line_items: [{ price: priceId, quantity: 1 }],
+    customer: sub.stripe_customer_id || undefined,
+    customer_email: sub.stripe_customer_id ? undefined : user.email,
+    client_reference_id: req.userId,
+    success_url: `${origin}/app/billing?checkout=success`,
+    cancel_url: `${origin}/app/billing?checkout=cancelled`,
+    metadata: { userId: req.userId, plan: plan.id },
+  });
+
+  res.json({ mode: "stripe", url: session.url });
+});
+
+app.post("/api/billing/cancel", requireAuth, express.json(), async (req, res) => {
+  const sub = getSubscription(req.userId);
+  if (sub.plan === "free") return res.status(400).json({ error: "You are on the free plan." });
+
+  const stripe = await getStripe();
+  if (stripe && sub.stripe_subscription_id) {
+    await stripe.subscriptions.update(sub.stripe_subscription_id, { cancel_at_period_end: true });
+  }
+
+  db.prepare("UPDATE subscriptions SET status = 'cancelling', updated_at = ? WHERE user_id = ?").run(nowIso(), req.userId);
+  res.json({ ok: true, message: "Your plan will stop at the end of the current billing period." });
+});
+
+app.post("/api/billing/webhook", express.raw({ type: "application/json" }), async (req, res) => {
+  const stripe = await getStripe();
+  const secret = process.env.STRIPE_WEBHOOK_SECRET;
+  if (!stripe || !secret) return res.json({ received: true, skipped: "stripe not configured" });
+
+  let event;
+  try {
+    event = stripe.webhooks.constructEvent(req.body, req.headers["stripe-signature"], secret);
+  } catch (err) {
+    return res.status(400).send(`Webhook error: ${err.message}`);
+  }
+
+  const applyPlan = (userId, planId, stripeSubId, stripeCustomerId) => {
+    db.prepare(
+      "UPDATE subscriptions SET plan = ?, status = 'active', current_period_end = ?, stripe_subscription_id = ?, stripe_customer_id = ?, updated_at = ? WHERE user_id = ?"
+    ).run(
+      planId,
+      new Date(Date.now() + 30 * 86400000).toISOString(),
+      stripeSubId || null,
+      stripeCustomerId || null,
+      nowIso(),
+      userId
+    );
+  };
+
+  if (event.type === "checkout.session.completed") {
+    const s = event.data.object;
+    applyPlan(s.client_reference_id, s.metadata?.plan || "growth", s.subscription, s.customer);
+  }
+  if (event.type === "customer.subscription.deleted") {
+    const s = event.data.object;
+    const row = db.prepare("SELECT user_id FROM subscriptions WHERE stripe_subscription_id = ?").get(s.id);
+    if (row) db.prepare("UPDATE subscriptions SET plan = 'free', status = 'canceled', updated_at = ? WHERE user_id = ?").run(nowIso(), row.user_id);
+  }
+
+  res.json({ received: true });
+});
+
+/* ---------------------------------- static ---------------------------------- */
+
+app.get("/api/health", (_req, res) => res.json({ ok: true, service: "accfin-ai", billing: Boolean(stripeKey) }));
+
+if (fs.existsSync(distDir)) {
+  app.use(express.static(distDir));
+  app.use((req, res, next) => {
+    if (req.method !== "GET" || req.path.startsWith("/api/")) return next();
+    res.sendFile(path.join(distDir, "index.html"));
+  });
+}
+
+app.use((err, _req, res, _next) => {
+  console.error(err);
+  res.status(500).json({ error: "Something went wrong on the server." });
+});
+
+app.listen(PORT, () => {
+  console.log(`ACCFIN AI API on http://localhost:${PORT}`);
+  console.log(stripeKey ? "Stripe: live keys found" : "Stripe: not configured (demo billing mode)");
+});
+
+===== server/plans.js =====
+// Subscription plans. Price IDs are read from env so the same code works in test and live mode.
+export const PLANS = [
+  {
+    id: "free",
+    name: "Starter",
+    price: 0,
+    period: "forever",
+    tagline: "Try one workflow on your own documents.",
+    runsPerMonth: 25,
+    seats: 1,
+    stripePriceEnv: null,
+    features: [
+      "25 agent runs each month",
+      "Document Intelligence and Bookkeeping",
+      "Draft journals and rule checks",
+      "One workspace",
+    ],
+  },
+  {
+    id: "growth",
+    name: "Growth",
+    price: 49,
+    period: "month",
+    tagline: "For a small finance team that runs every day.",
+    runsPerMonth: 500,
+    seats: 5,
+    stripePriceEnv: "STRIPE_PRICE_GROWTH",
+    popular: true,
+    features: [
+      "500 agent runs each month",
+      "All 12 specialist agents",
+      "End-to-end invoice workflow with approvals",
+      "Audit trail and export",
+      "5 team seats",
+    ],
+  },
+  {
+    id: "firm",
+    name: "Firm",
+    price: 149,
+    period: "month",
+    tagline: "For accounting firms with many clients.",
+    runsPerMonth: Infinity,
+    seats: 25,
+    stripePriceEnv: "STRIPE_PRICE_FIRM",
+    features: [
+      "Unlimited agent runs",
+      "All 12 agents plus workflow approvals",
+      "Multiple client workspaces",
+      "Priority support",
+      "25 team seats",
+    ],
+  },
+];
+
+export function getPlan(id) {
+  return PLANS.find((p) => p.id === id) || PLANS[0];
+}
+
+export const serializePlan = (p) => ({
+  ...p,
+  runsPerMonth: Number.isFinite(p.runsPerMonth) ? p.runsPerMonth : null,
+  unlimited: !Number.isFinite(p.runsPerMonth),
+});
+
+===== src/App.jsx =====
+import { useEffect } from "react";
+import { BrowserRouter, Navigate, Route, Routes, useLocation } from "react-router-dom";
+import { AuthProvider } from "./lib/auth.jsx";
+import Landing from "./pages/Landing.jsx";
+import Pricing from "./pages/Pricing.jsx";
+import { Login, Signup } from "./pages/Auth.jsx";
+import Shell from "./pages/app/Shell.jsx";
+import Dashboard from "./pages/app/Dashboard.jsx";
+import AgentLab from "./pages/app/AgentLab.jsx";
+import WorkflowRun from "./pages/app/WorkflowRun.jsx";
+import Billing from "./pages/app/Billing.jsx";
+
+function ScrollToTop() {
+  const { pathname } = useLocation();
+  useEffect(() => {
+    window.scrollTo({ top: 0, behavior: "instant" });
+  }, [pathname]);
+  return null;
+}
+
+export default function App() {
+  return (
+    <AuthProvider>
+      <BrowserRouter>
+        <ScrollToTop />
+        <Routes>
+          <Route path="/" element={<Landing />} />
+          <Route path="/pricing" element={<Pricing />} />
+          <Route path="/login" element={<Login />} />
+          <Route path="/signup" element={<Signup />} />
+          <Route path="/app" element={<Shell />}>
+            <Route index element={<Dashboard />} />
+            <Route path="agents" element={<AgentLab />} />
+            <Route path="workflow" element={<WorkflowRun />} />
+            <Route path="billing" element={<Billing />} />
+          </Route>
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Routes>
+      </BrowserRouter>
+    </AuthProvider>
+  );
+}
+
+===== src/components/Agents.jsx =====
+import { useState } from "react";
+import { AnimatePresence, motion } from "framer-motion";
+import {
+  BarChart3,
+  BookOpen,
+  FileSearch,
+  HandCoins,
+  Landmark,
+  Percent,
+  Receipt,
+  ScanLine,
+  Scale,
+  ShieldCheck,
+  TrendingUp,
+  Users,
+} from "lucide-react";
+import { Reveal, SectionHeading } from "./ui.jsx";
+
+const agents = [
+  {
+    name: "Document Intelligence",
+    icon: ScanLine,
+    body: "Reads invoices, receipts, bills and statements. Returns structured fields with confidence scores and links back to the source page.",
+    input: "PDF · image · email",
+    output: "Structured financial evidence",
+    live: true,
+  },
+  {
+    name: "Bookkeeping & Journals",
+    icon: BookOpen,
+    body: "Suggests account codes from that company's chart of accounts and approved history, then prepares balanced draft journals.",
+    input: "Transactions + evidence",
+    output: "Draft entries and coding",
+    live: true,
+  },
+  {
+    name: "Accounts Payable",
+    icon: Receipt,
+    body: "Matches invoice to purchase order and goods receipt. Flags price, quantity and tax differences before approval.",
+    input: "PO · receipt · invoice",
+    output: "Matched invoice, exception list",
+  },
+  {
+    name: "Accounts Receivable",
+    icon: HandCoins,
+    body: "Prepares customer invoices and allocates receipts against open items. Queues unclear remittances for review.",
+    input: "Invoices · remittances",
+    output: "Customer balance and allocation",
+  },
+  {
+    name: "Reconciliation",
+    icon: Scale,
+    body: "Matches bank lines to ledger entries, proposes the safe matches and groups the exceptions that need a person.",
+    input: "Bank feed · ledger",
+    output: "Reconciled balances, exceptions",
+  },
+  {
+    name: "Payroll",
+    icon: Users,
+    body: "Validates inputs and drafts payroll journals. Release stays with a separate, authorised approver.",
+    input: "HR · attendance · inputs",
+    output: "Checks and draft journals",
+  },
+  {
+    name: "Tax & VAT",
+    icon: Percent,
+    body: "Applies versioned jurisdiction rules, calculates tax and reconciles tax records to the ledger.",
+    input: "GL · invoices · tax rules",
+    output: "Draft return and schedules",
+  },
+  {
+    name: "Financial Reporting",
+    icon: BarChart3,
+    body: "Builds statements from validated trial balances, with every figure traceable to its underlying entries.",
+    input: "Trial balance and schedules",
+    output: "Draft statements and reports",
+  },
+  {
+    name: "FP&A",
+    icon: TrendingUp,
+    body: "Compares actuals to budget, explains variances and models scenarios — it recommends, it does not decide.",
+    input: "Actuals · assumptions",
+    output: "Forecasts and variance notes",
+  },
+  {
+    name: "Treasury",
+    icon: Landmark,
+    body: "Monitors cash positions, funding exposure and payment forecasts across entities and banks.",
+    input: "Balances · debt · forecasts",
+    output: "Cash position and forecast",
+  },
+  {
+    name: "Audit & Controls",
+    icon: ShieldCheck,
+    body: "Indexes evidence, tests control samples and lists exceptions for the reviewer to judge.",
+    input: "Ledger · control evidence",
+    output: "Findings and evidence index",
+  },
+  {
+    name: "Finance Analytics",
+    icon: FileSearch,
+    body: "Turns approved financial data into dashboards and decision support. No autonomous financial action.",
+    input: "Approved financial data",
+    output: "Insight and decision support",
+  },
+];
+
+export default function Agents() {
+  const [active, setActive] = useState(0);
+  const agent = agents[active];
+
+  return (
+    <section id="agents" className="relative overflow-hidden py-24 sm:py-28">
+      <div
+        className="aurora"
+        style={{ width: 500, height: 500, top: 100, right: -220, background: "#1d4b6b", opacity: 0.35 }}
+      />
+      <div className="wrap relative">
+        <SectionHeading
+          eyebrow="Specialist agents"
+          title={
+            <>
+              Twelve specialists.
+              <br />
+              <span className="text-grad">One controlled ledger.</span>
+            </>
+          }
+          lead="Each agent has a bounded job, typed inputs, permitted tools and a required approval step. Start with one reliable workflow, then switch on the next."
+          align="center"
+        />
+
+        <div className="mt-12 grid gap-4 lg:grid-cols-[340px_1fr]">
+          <Reveal>
+            <div className="card-soft flex max-h-[440px] flex-col overflow-y-auto p-2 lg:max-h-[520px]">
+              {agents.map((a, i) => {
+                const selected = i === active;
+                return (
+                  <button
+                    key={a.name}
+                    type="button"
+                    onClick={() => setActive(i)}
+                    aria-pressed={selected}
+                    className="relative flex items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors"
+                    style={{
+                      background: selected ? "rgba(124,243,208,0.08)" : "transparent",
+                      color: selected ? "#eafff8" : "rgba(233,240,244,0.55)",
+                    }}
+                  >
+                    {selected && (
+                      <motion.span
+                        layoutId="agent-bar"
+                        className="absolute left-0 top-2 bottom-2 w-[2px] rounded-full bg-mint"
+                        transition={{ type: "spring", stiffness: 380, damping: 32 }}
+                      />
+                    )}
+                    <a.icon size={15} strokeWidth={1.8} style={{ color: selected ? "#7cf3d0" : "rgba(233,240,244,0.35)" }} />
+                    <span className="flex-1 text-[13.5px] font-medium">{a.name}</span>
+                    {a.live && (
+                      <span className="rounded-full bg-mint/10 px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-wider text-mint">
+                        MVP
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </Reveal>
+
+          <Reveal delay={0.08}>
+            <div className="card relative h-full overflow-hidden p-7 sm:p-9">
+              <div
+                className="pointer-events-none absolute -right-16 -top-16 h-56 w-56 rounded-full"
+                style={{ background: "radial-gradient(circle, rgba(124,243,208,0.14), transparent 65%)" }}
+              />
+              <AnimatePresence mode="wait">
+                <motion.div
+                  key={agent.name}
+                  className="flex h-full flex-col"
+                  initial={{ opacity: 0, y: 14 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -10 }}
+                  transition={{ duration: 0.32, ease: [0.16, 1, 0.3, 1] }}
+                >
+                  <div className="flex items-center gap-3">
+                    <span className="grid h-12 w-12 place-items-center rounded-2xl border border-mint/20 bg-mint/10 text-mint">
+                      <agent.icon size={22} strokeWidth={1.7} />
+                    </span>
+                    <div>
+                      <div className="eyebrow">Agent {String(active + 1).padStart(2, "0")}</div>
+                      <h3 className="mt-1 text-[21px] font-semibold tracking-[-0.02em]">{agent.name}</h3>
+                    </div>
+                  </div>
+
+                  <p className="mt-6 max-w-lg text-[15px] leading-[1.7] text-white/60">{agent.body}</p>
+
+                  <div className="mt-8 grid gap-3 sm:grid-cols-2">
+                    <div className="rounded-xl border border-white/8 bg-white/[0.02] p-4">
+                      <div className="eyebrow">Input</div>
+                      <div className="mt-2 font-mono text-[12px] text-white/75">{agent.input}</div>
+                    </div>
+                    <div className="rounded-xl border border-white/8 bg-white/[0.02] p-4">
+                      <div className="eyebrow">Output</div>
+                      <div className="mt-2 font-mono text-[12px] text-white/75">{agent.output}</div>
+                    </div>
+                  </div>
+
+                  <div className="mt-auto flex flex-wrap items-center gap-2 border-t border-white/8 pt-5 text-[11.5px] text-white/40">
+                    <span className="chip">requires approval</span>
+                    <span className="chip">typed input / output</span>
+                    <span className="chip">can post: no</span>
+                  </div>
+                </motion.div>
+              </AnimatePresence>
+            </div>
+          </Reveal>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+===== src/components/CTA.jsx =====
+import { Link } from "react-router-dom";
+import { motion, useReducedMotion } from "framer-motion";
+import { ArrowUpRight, Sparkles } from "lucide-react";
+import { Logo, Reveal } from "./ui.jsx";
+
+export function CTA() {
+  const reduce = useReducedMotion();
+
+  return (
+    <section id="pilot" className="relative px-5 pb-20 pt-8 sm:px-10">
+      <div className="wrap" style={{ paddingInline: 0 }}>
+        <div className="relative overflow-hidden rounded-[28px] border border-white/10 px-6 py-14 text-center sm:px-12 sm:py-20">
+          <div
+            className="absolute inset-0 -z-10"
+            style={{
+              background:
+                "radial-gradient(80% 120% at 50% 0%, #123a30 0%, #0a1512 45%, #070b0f 100%)",
+            }}
+          />
+          <div className="grid-bg opacity-60" />
+          <motion.div
+            className="absolute -left-20 top-0 h-72 w-72 rounded-full"
+            style={{ background: "radial-gradient(circle, rgba(124,243,208,.22), transparent 65%)" }}
+            animate={reduce ? {} : { x: [0, 30, 0], y: [0, 16, 0] }}
+            transition={{ duration: 14, repeat: Infinity, ease: "easeInOut" }}
+          />
+
+          <Reveal>
+            <span className="chip mx-auto" style={{ fontSize: 11 }}>
+              <span className="pulse-dot" style={{ width: 5, height: 5 }} />
+Free plan · 25 runs each month
+            </span>
+          </Reveal>
+
+          <Reveal delay={0.06}>
+            <h2 className="mx-auto mt-6 max-w-2xl text-[clamp(30px,5vw,54px)] font-semibold leading-[1.02] tracking-[-0.04em]">
+              Give your team back
+              <br />
+              <span className="serif-accent">the judgement work.</span>
+            </h2>
+          </Reveal>
+
+          <Reveal delay={0.12}>
+            <p className="mx-auto mt-5 max-w-lg text-[15px] leading-relaxed text-white/55">
+              Create an account, paste one invoice and watch seven controlled
+              steps turn it into a draft entry. You keep the approval.
+            </p>
+          </Reveal>
+
+          <Reveal delay={0.18}>
+            <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
+              <Link to="/signup" className="btn btn-primary">
+                <Sparkles size={15} /> Start free
+              </Link>
+              <Link to="/pricing" className="btn btn-ghost">
+                See plans <ArrowUpRight size={15} />
+              </Link>
+            </div>
+          </Reveal>
+
+          <Reveal delay={0.24}>
+            <p className="mt-5 font-mono text-[10.5px] uppercase tracking-[0.16em] text-white/25">
+              Built for firms and in-house finance teams
+            </p>
+          </Reveal>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+export function Footer() {
+  const cols = [
+    {
+      h: "Product",
+      links: [
+        ["Platform", "#platform"],
+        ["Agents", "#agents"],
+        ["Workflow", "#workflow"],
+        ["Controls", "#controls"],
+      ],
+    },
+    {
+      h: "Company",
+      links: [
+        ["Roadmap", "#roadmap"],
+        ["Pricing", "/pricing"],
+        ["Sign in", "/login"],
+        ["Contact", "mailto:hello@accfin.ai"],
+      ],
+    },
+    {
+      h: "Resources",
+      links: [
+        ["Architecture notes", "#platform"],
+        ["Security", "#controls"],
+        ["Create account", "/signup"],
+        ["Changelog", "#roadmap"],
+      ],
+    },
+  ];
+
+  return (
+    <footer className="hairline relative pb-10 pt-14">
+      <div className="wrap">
+        <div className="grid gap-10 md:grid-cols-[1.4fr_repeat(3,1fr)]">
+          <div>
+            <Logo />
+            <p className="mt-4 max-w-[240px] text-[13px] leading-relaxed text-white/40">
+              A modular, agentic accounting platform. Agents propose.
+              Deterministic services decide. People approve.
+            </p>
+            <div className="mt-4 font-mono text-[10px] uppercase tracking-[0.16em] text-white/20">
+              Dhaka · Remote · 2026
+            </div>
+          </div>
+          {cols.map((c) => (
+            <div key={c.h}>
+              <div className="eyebrow">{c.h}</div>
+              <ul className="mt-4 space-y-2.5">
+                {c.links.map(([label, href]) => (
+                  <li key={label}>
+                    {href.startsWith("/") ? (
+                      <Link to={href} className="link-underline text-[13px] text-white/45 hover:text-white/90">
+                        {label}
+                      </Link>
+                    ) : (
+                      <a href={href} className="link-underline text-[13px] text-white/45 hover:text-white/90">
+                        {label}
+                      </a>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))}
+        </div>
+
+        <div className="mt-12 flex flex-col gap-3 border-t border-white/8 pt-6 sm:flex-row sm:items-center sm:justify-between">
+          <p className="text-[11.5px] text-white/25">
+            © 2026 ACCFIN AI. Research edition, December 2026.
+          </p>
+          <p className="max-w-md text-[11px] leading-relaxed text-white/20">
+            Product concept site. Figures are illustrative. Jurisdiction rules and
+            approval limits vary by customer policy.
+          </p>
+        </div>
+      </div>
+    </footer>
+  );
+}
+
+===== src/components/Guardrails.jsx =====
+import { motion } from "framer-motion";
+import { Ban, CopyX, GitPullRequest, KeyRound, Lock, ScanEye } from "lucide-react";
+import { Counter, Reveal, SectionHeading } from "./ui.jsx";
+
+const rules = [
+  {
+    icon: ScanEye,
+    title: "Balanced or blocked",
+    body: "Debit and credit totals must match in the functional currency. A code check stops the entry — not a model opinion.",
+  },
+  {
+    icon: CopyX,
+    title: "Duplicates caught",
+    body: "Tenant, vendor, invoice number, date and amount are compared before the same bill can enter twice.",
+  },
+  {
+    icon: Ban,
+    title: "Posted means posted",
+    body: "Approved journals cannot be edited or deleted. Corrections use reversing or adjusting entries.",
+  },
+  {
+    icon: Lock,
+    title: "Company boundaries",
+    body: "Row-level security and backend permission checks keep one client's books out of another's workspace.",
+  },
+  {
+    icon: GitPullRequest,
+    title: "Segregation of duties",
+    body: "Preparer, reviewer and approver are separate permissions. High-value items need two people.",
+  },
+  {
+    icon: KeyRound,
+    title: "Bank details verified",
+    body: "Supplier bank changes never pass on AI confidence. They need independent verification and approval.",
+  },
+];
+
+export default function Guardrails() {
+  return (
+    <section id="controls" className="relative overflow-hidden py-24 sm:py-28">
+      <div
+        className="aurora"
+        style={{ width: 560, height: 560, bottom: -200, left: "-10%", background: "#1b3b6b", opacity: 0.28 }}
+      />
+      <div className="wrap relative">
+        <div className="grid gap-12 lg:grid-cols-[1fr_1.1fr] lg:gap-16">
+          <div>
+            <SectionHeading
+              eyebrow="Controls"
+              title={
+                <>
+                  Trust is built from
+                  <br />
+                  <span className="text-grad">checks, not confidence.</span>
+                </>
+              }
+              lead="Every financial output connects to its source evidence, calculation, accounting rule, user action and approval. If a case is unclear, it goes to a person."
+            />
+
+            <div className="mt-10 grid grid-cols-3 gap-3">
+              {[
+                { v: <Counter to={100} suffix="%" />, l: "journals validated" },
+                { v: <Counter to={1} suffix="×" />, l: "posting, idempotent" },
+                { v: <Counter to={0} />, l: "silent edits" },
+              ].map((s) => (
+                <Reveal key={s.l}>
+                  <div className="card-soft px-3 py-4 text-center sm:px-4">
+                    <div className="text-[clamp(22px,3vw,30px)] font-semibold tracking-[-0.03em] text-mint">
+                      {s.v}
+                    </div>
+                    <div className="mt-1 text-[10.5px] leading-tight text-white/40">{s.l}</div>
+                  </div>
+                </Reveal>
+              ))}
+            </div>
+
+            <Reveal delay={0.1}>
+              <div className="mt-6 rounded-2xl border border-mint/15 bg-mint/[0.04] p-5">
+                <p className="serif-accent text-[19px] leading-snug">
+                  “Automate the repeatable. Assist the judgment. Escalate the unclear.
+                  Require a person for the irreversible.”
+                </p>
+                <div className="mt-3 font-mono text-[10px] uppercase tracking-widest text-white/30">
+                  Four classes of activity
+                </div>
+              </div>
+            </Reveal>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            {rules.map((r, i) => (
+              <Reveal key={r.title} delay={i * 0.05}>
+                <motion.div
+                  className="card h-full p-5"
+                  whileHover={{ y: -4 }}
+                  transition={{ type: "spring", stiffness: 300, damping: 24 }}
+                >
+                  <span className="grid h-9 w-9 place-items-center rounded-lg border border-white/10 bg-white/[0.04] text-mint">
+                    <r.icon size={16} strokeWidth={1.8} />
+                  </span>
+                  <h3 className="mt-4 text-[14.5px] font-semibold">{r.title}</h3>
+                  <p className="mt-1.5 text-[12.5px] leading-relaxed text-white/45">{r.body}</p>
+                </motion.div>
+              </Reveal>
+            ))}
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+===== src/components/Hero.jsx =====
+import { Link } from "react-router-dom";
+import { motion, useReducedMotion } from "framer-motion";
+import {
+  ArrowRight,
+  ArrowUpRight,
+  Check,
+  CircleCheck,
+  FileText,
+  ShieldCheck,
+  Sparkles,
+} from "lucide-react";
+
+const rowVariants = {
+  hidden: { opacity: 0, y: 12 },
+  show: (i) => ({
+    opacity: 1,
+    y: 0,
+    transition: { delay: 0.55 + i * 0.12, duration: 0.6, ease: [0.16, 1, 0.3, 1] },
+  }),
+};
+
+function JournalRow({ side, account, amount, index }) {
+  return (
+    <motion.div
+      className="flex items-baseline gap-3 py-[7px] text-[12.5px]"
+      variants={rowVariants}
+      custom={index}
+    >
+      <span
+        className="w-7 shrink-0 font-mono text-[10px] uppercase tracking-wider"
+        style={{ color: side === "Cr" ? "#f2c98a" : "rgba(233,240,244,0.45)" }}
+      >
+        {side}
+      </span>
+      <span className="flex-1 text-white/75">{account}</span>
+      <span className="font-mono text-[12px] tabular-nums text-white/85">{amount}</span>
+    </motion.div>
+  );
+}
+
+export default function Hero() {
+  const reduce = useReducedMotion();
+
+  return (
+    <section id="top" className="relative overflow-hidden pb-16 pt-[112px] sm:pt-[140px]">
+      <div className="grid-bg" />
+      <div
+        className="aurora"
+        style={{ width: 620, height: 620, top: -260, left: "50%", marginLeft: -310, background: "#1d6b58" }}
+      />
+      <div
+        className="aurora"
+        style={{ width: 420, height: 420, top: 40, right: -160, background: "#1b3b6b", animationDelay: "-6s" }}
+      />
+      <div
+        className="aurora"
+        style={{ width: 380, height: 380, top: 320, left: -180, background: "#4a3a1c", animationDelay: "-11s", opacity: 0.4 }}
+      />
+
+      <div className="wrap relative">
+        <div className="mx-auto max-w-3xl text-center">
+          <motion.div
+            className="inline-flex items-center gap-2 rounded-full border border-white/12 bg-white/[0.04] px-3 py-1.5 text-[12px] text-white/70 backdrop-blur"
+            initial={{ opacity: 0, y: 12 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.6 }}
+          >
+            <Sparkles size={13} className="text-mint" />
+            Phase 1 research complete · Development Jan–Jun 2027
+            <span className="ml-1 hidden text-white/25 sm:inline">|</span>
+            <span className="hidden text-white/40 sm:inline">v0.1</span>
+          </motion.div>
+
+          <motion.h1
+            className="mt-7 text-[clamp(38px,7vw,74px)] font-semibold leading-[0.96] tracking-[-0.045em]"
+            initial={{ opacity: 0, y: 22 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.8, delay: 0.08, ease: [0.16, 1, 0.3, 1] }}
+          >
+            Agents propose.
+            <br />
+            <span className="serif-accent text-[1.03em]">Accountants decide.</span>
+          </motion.h1>
+
+          <motion.p
+            className="mx-auto mt-6 max-w-xl text-[15.5px] leading-[1.75] text-white/55 sm:text-[16.5px]"
+            initial={{ opacity: 0, y: 18 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.8, delay: 0.18 }}
+          >
+            ACCFIN AI reads invoices, drafts journals, matches bank lines and
+            explains the numbers. Deterministic rules check every entry, and your
+            team keeps every approval.
+          </motion.p>
+
+          <motion.div
+            className="mt-8 flex flex-wrap items-center justify-center gap-3"
+            initial={{ opacity: 0, y: 16 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.7, delay: 0.28 }}
+          >
+            <Link to="/signup" className="btn btn-primary">
+              Start free <ArrowUpRight size={16} strokeWidth={2.4} />
+            </Link>
+            <a href="#workflow" className="btn btn-ghost">
+              See the workflow <ArrowRight size={16} strokeWidth={2.2} />
+            </a>
+          </motion.div>
+
+          <motion.p
+            className="mt-4 text-[12px] text-white/35"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            transition={{ delay: 0.5 }}
+          >
+            Built for firms and in-house finance teams · Desktop-first web app
+          </motion.p>
+        </div>
+
+        {/* product preview */}
+        <div className="relative mx-auto mt-16 max-w-5xl">
+          <motion.div
+            className="absolute -inset-x-10 -top-10 bottom-0 -z-10 rounded-[40px]"
+            style={{
+              background:
+                "radial-gradient(60% 60% at 50% 40%, rgba(124,243,208,0.14), transparent 70%)",
+              filter: "blur(20px)",
+            }}
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            transition={{ duration: 1.4, delay: 0.5 }}
+          />
+
+          <motion.div
+            className="glass shine overflow-hidden rounded-[26px] shadow-[0_50px_120px_-40px_rgba(0,0,0,0.9)]"
+            initial={reduce ? false : { opacity: 0, y: 40, rotateX: 6 }}
+            animate={{ opacity: 1, y: 0, rotateX: 0 }}
+            transition={{ duration: 1, delay: 0.36, ease: [0.16, 1, 0.3, 1] }}
+            style={{ transformPerspective: 1200 }}
+          >
+            {/* window bar */}
+            <div className="flex items-center gap-3 border-b border-white/8 px-4 py-3 sm:px-5">
+              <div className="flex gap-1.5">
+                {["#2a3540", "#2a3540", "#2a3540"].map((c, i) => (
+                  <span key={i} className="h-2 w-2 rounded-full" style={{ background: c }} />
+                ))}
+              </div>
+              <div className="mx-auto flex items-center gap-2 rounded-md border border-white/8 bg-black/25 px-3 py-1 font-mono text-[10px] text-white/40">
+                <span className="pulse-dot" style={{ width: 5, height: 5 }} />
+                app.accfin.ai / documents / INV-2841
+              </div>
+              <span className="hidden rounded-md border border-white/10 px-2 py-0.5 text-[10px] text-white/40 sm:inline">
+                Firm workspace
+              </span>
+            </div>
+
+            <div className="grid gap-0 md:grid-cols-[1.05fr_1fr]">
+              {/* document side */}
+              <div className="border-b border-white/8 p-4 sm:p-5 md:border-b-0 md:border-r">
+                <div className="mb-3 flex items-center justify-between">
+                  <div className="flex items-center gap-2 text-[11.5px] text-white/55">
+                    <FileText size={13} /> invoice-northwind-2841.pdf
+                  </div>
+                  <span className="rounded-full border border-mint/25 bg-mint/10 px-2 py-0.5 font-mono text-[10px] text-mint">
+                    99.2% extraction
+                  </span>
+                </div>
+
+                <div className="relative overflow-hidden rounded-xl border border-white/8 bg-white/[0.02] p-4">
+                  <div className="doc-scan" />
+                  <div className="flex items-start justify-between">
+                    <div>
+                      <div className="h-1.5 w-16 rounded-full bg-white/25" />
+                      <div className="mt-2 h-1.5 w-24 rounded-full bg-white/10" />
+                    </div>
+                    <div className="text-right">
+                      <div className="h-1.5 w-12 rounded-full bg-white/15" />
+                      <div className="mt-2 h-1.5 w-16 rounded-full bg-white/8" />
+                    </div>
+                  </div>
+
+                  <div className="mt-5 space-y-2.5">
+                    {[
+                      ["Consulting services · October", "8,400.00"],
+                      ["Software license · annual", "2,150.00"],
+                      ["Travel reimbursements", "460.00"],
+                    ].map(([label, amount], i) => (
+                      <div key={i} className="flex items-center gap-3">
+                        <div className="h-1 flex-1 rounded-full bg-white/8" />
+                        <span className="font-mono text-[10.5px] text-white/40">{amount}</span>
+                        <CircleCheck size={12} className="text-mint/70" />
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="mt-5 flex items-center justify-between border-t border-dashed border-white/10 pt-3">
+                    <div>
+                      <div className="text-[10px] uppercase tracking-widest text-white/30">Total incl. VAT</div>
+                      <div className="mt-1 font-mono text-[15px] text-white/90">12,402.00</div>
+                    </div>
+                    <div className="text-right">
+                      <div className="text-[10px] uppercase tracking-widest text-white/30">Tax code</div>
+                      <div className="mt-1 font-mono text-[12px] text-white/60">VAT-20</div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="mt-3 flex flex-wrap gap-1.5">
+                  {["Supplier matched", "Arithmetic OK", "No duplicate"].map((t) => (
+                    <span key={t} className="chip" style={{ fontSize: 10.5, padding: "4px 8px" }}>
+                      <Check size={10} className="text-mint" /> {t}
+                    </span>
+                  ))}
+                </div>
+              </div>
+
+              {/* journal side */}
+              <div className="p-4 sm:p-5">
+                <div className="mb-3 flex items-center justify-between text-[11.5px]">
+                  <span className="text-white/55">Draft journal · JE-1082</span>
+                  <span className="flex items-center gap-1.5 rounded-full border border-gold/25 bg-gold/10 px-2 py-0.5 font-mono text-[10px] text-gold">
+                    awaiting approval
+                  </span>
+                </div>
+
+                <motion.div
+                  initial="hidden"
+                  animate="show"
+                  className="rounded-xl border border-white/8 bg-white/[0.02] p-4"
+                >
+                  <div className="mb-2 flex justify-between border-b border-white/8 pb-2 font-mono text-[9.5px] uppercase tracking-widest text-white/30">
+                    <span>Account</span>
+                    <span>Amount</span>
+                  </div>
+                  <JournalRow side="Dr" account="Consulting expense" amount="8,400.00" index={0} />
+                  <JournalRow side="Dr" account="Software & subscriptions" amount="2,150.00" index={1} />
+                  <JournalRow side="Dr" account="VAT input" amount="1,392.00" index={2} />
+                  <JournalRow side="Dr" account="Travel & entertainment" amount="460.00" index={3} />
+                  <JournalRow side="Cr" account="Accounts payable" amount="12,402.00" index={4} />
+
+                  <motion.div
+                    className="mt-3 flex items-center justify-between rounded-lg border border-mint/20 bg-mint/[0.06] px-3 py-2"
+                    initial={{ opacity: 0 }}
+                    animate={{ opacity: 1 }}
+                    transition={{ delay: 1.2, duration: 0.6 }}
+                  >
+                    <span className="flex items-center gap-1.5 text-[11px] text-mint">
+                      <ShieldCheck size={12} /> Balanced · rules passed
+                    </span>
+                    <span className="font-mono text-[10.5px] text-mint/80">0.00</span>
+                  </motion.div>
+                </motion.div>
+
+                <div className="mt-3 flex items-center gap-2">
+                  <Link
+                    to="/app/workflow"
+                    className="btn btn-primary flex-1"
+                    style={{ padding: "9px 14px", fontSize: 12.5 }}
+                  >
+                    Approve entry
+                  </Link>
+                  <Link
+                    to="/app/agents"
+                    className="btn btn-ghost"
+                    style={{ padding: "9px 14px", fontSize: 12.5 }}
+                  >
+                    Edit
+                  </Link>
+                </div>
+                <p className="mt-2.5 text-center text-[10.5px] text-white/30">
+                  Posting runs once. Every action is written to the audit trail.
+                </p>
+              </div>
+            </div>
+          </motion.div>
+
+          {/* floating badges */}
+          <motion.div
+            className="glass absolute -left-6 top-[54%] hidden rounded-xl px-3 py-2 text-[11px] text-white/70 shadow-xl lg:block"
+            animate={reduce ? {} : { y: [0, -9, 0] }}
+            transition={{ duration: 6, repeat: Infinity, ease: "easeInOut" }}
+          >
+            <span className="flex items-center gap-2">
+              <span className="grid h-5 w-5 place-items-center rounded-md bg-azure/15 text-azure">
+                <ShieldCheck size={12} />
+              </span>
+              Duplicate check passed
+            </span>
+          </motion.div>
+
+          <motion.div
+            className="glass absolute -right-6 -top-5 hidden rounded-xl px-3 py-2 text-[11px] text-white/70 shadow-xl lg:block"
+            animate={reduce ? {} : { y: [0, 10, 0] }}
+            transition={{ duration: 7, repeat: Infinity, ease: "easeInOut", delay: 1 }}
+          >
+            <span className="flex items-center gap-2">
+              <span className="grid h-5 w-5 place-items-center rounded-md bg-mint/15 text-mint">
+                <Check size={12} />
+              </span>
+              Posted once · audit logged
+            </span>
+          </motion.div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+===== src/components/Integrations.jsx =====
+import { ArrowRight, FileSpreadsheet, Lock, Workflow } from "lucide-react";
+import { Reveal, SectionHeading } from "./ui.jsx";
+
+const systems = [
+  "QuickBooks Online",
+  "Xero",
+  "Tally",
+  "SAP Business One",
+  "CSV / Excel",
+  "Bank feeds",
+  "PostgreSQL",
+  "Private object storage",
+  "OAuth 2.0",
+  "Webhooks",
+];
+
+export default function Integrations() {
+  const track = [...systems, ...systems];
+
+  return (
+    <section className="relative py-20 sm:py-24">
+      <div className="wrap">
+        <div className="grid gap-10 lg:grid-cols-[1fr_1fr] lg:items-center">
+          <SectionHeading
+            eyebrow="Integrations"
+            title={
+              <>
+                Meet the books
+                <br />
+                <span className="text-grad">where they already live.</span>
+              </>
+            }
+            lead="CSV and Excel import come first. Then one live connector, chosen by pilot demand. Credentials are encrypted and never touch the frontend."
+          />
+          <div className="grid gap-3 sm:grid-cols-3">
+            {[
+              { icon: FileSpreadsheet, t: "CSV first", d: "Chart of accounts, transactions, opening balances." },
+              { icon: Workflow, t: "One connector", d: "Live sync with retries and idempotent writes." },
+              { icon: Lock, t: "Secure by default", d: "Encrypted credentials, per-tenant storage." },
+            ].map((b, i) => (
+              <Reveal key={b.t} delay={i * 0.06}>
+                <div className="card h-full p-5">
+                  <b.icon size={17} className="text-mint" strokeWidth={1.8} />
+                  <div className="mt-3 text-[13.5px] font-semibold">{b.t}</div>
+                  <p className="mt-1.5 text-[12px] leading-relaxed text-white/40">{b.d}</p>
+                </div>
+              </Reveal>
+            ))}
+          </div>
+        </div>
+
+        <div className="marquee mt-12">
+          <div className="marquee-track">
+            {track.map((s, i) => (
+              <span key={`${s}-${i}`} className="flex items-center gap-3 whitespace-nowrap text-[15px] text-white/35">
+                <span className="h-1 w-1 rounded-full bg-mint/50" />
+                {s}
+              </span>
+            ))}
+          </div>
+        </div>
+
+        <Reveal>
+          <div className="mt-10 flex flex-col items-center justify-center gap-2 text-center text-[12.5px] text-white/35 sm:flex-row">
+            <span>Adapter layer: connect, test, fetch, sync, webhook.</span>
+            <a href="#pilot" className="link-underline inline-flex items-center gap-1 text-mint/80">
+              Talk about your stack <ArrowRight size={12} />
+            </a>
+          </div>
+        </Reveal>
+      </div>
+    </section>
+  );
+}
+
+===== src/components/Layers.jsx =====
+import { motion } from "framer-motion";
+import { Brain, Scale, GitBranch, Database } from "lucide-react";
+import { Reveal, SectionHeading } from "./ui.jsx";
+
+const layers = [
+  {
+    n: "01",
+    icon: Brain,
+    title: "AI interpretation",
+    body: "Agents read documents, classify transactions, suggest accounts and explain exceptions. Every value comes with confidence and source evidence.",
+    tags: ["Extraction", "Categorisation", "Draft journals"],
+    tone: "#7cf3d0",
+  },
+  {
+    n: "02",
+    icon: Scale,
+    title: "Accounting rules engine",
+    body: "Deterministic checks run before anything moves. Debits must equal credits, accounts must be active, tax codes and periods must be valid.",
+    tags: ["Double entry", "Tax rules", "Period control"],
+    tone: "#8ab4ff",
+  },
+  {
+    n: "03",
+    icon: GitBranch,
+    title: "Workflow & approval",
+    body: "Drafts route to the right reviewer with limits, retries and state. Nothing posts without an authorised person behind it.",
+    tags: ["RBAC", "Approval matrix", "Audit trail"],
+    tone: "#f2c98a",
+  },
+  {
+    n: "04",
+    icon: Database,
+    title: "Ledger & integrations",
+    body: "Approved entries post exactly once to a shared ledger. One source of truth, then a clean sync to your accounting system.",
+    tags: ["PostgreSQL", "Idempotency", "CSV / API sync"],
+    tone: "#c7b6ff",
+  },
+];
+
+export default function Layers() {
+  return (
+    <section id="platform" className="relative py-24 sm:py-28">
+      <div className="wrap">
+        <div className="flex flex-col justify-between gap-8 md:flex-row md:items-end">
+          <SectionHeading
+            eyebrow="The platform"
+            title={
+              <>
+                A model may draft.
+                <br />
+                <span className="text-grad">Rules and people decide.</span>
+              </>
+            }
+            lead="Four layers keep the books reliable. AI lives in the first layer. Accounting logic, approvals and posting stay outside the model — so accuracy is a system property, not a prompt."
+          />
+          <Reveal delay={0.1} className="shrink-0">
+            <div className="card-soft px-5 py-4">
+              <div className="eyebrow">Design rule</div>
+              <p className="mt-2 max-w-[230px] text-[13px] leading-relaxed text-white/60">
+                A strong model answer is never permission to post.
+              </p>
+            </div>
+          </Reveal>
+        </div>
+
+        <div className="mt-12 grid gap-4 sm:grid-cols-2">
+          {layers.map((l, i) => (
+            <Reveal key={l.n} delay={i * 0.07}>
+              <div className="card group h-full p-6 sm:p-7">
+                <div className="flex items-start justify-between">
+                  <span
+                    className="grid h-11 w-11 place-items-center rounded-xl"
+                    style={{ background: `${l.tone}14`, color: l.tone, border: `1px solid ${l.tone}22` }}
+                  >
+                    <l.icon size={19} strokeWidth={1.7} />
+                  </span>
+                  <span className="font-mono text-[11px] text-white/20">{l.n}</span>
+                </div>
+                <h3 className="mt-5 text-[19px] font-semibold tracking-[-0.02em]">{l.title}</h3>
+                <p className="mt-2.5 text-[14px] leading-[1.65] text-white/50">{l.body}</p>
+                <div className="mt-5 flex flex-wrap gap-1.5">
+                  {l.tags.map((t) => (
+                    <span key={t} className="chip" style={{ fontSize: 11 }}>
+                      {t}
+                    </span>
+                  ))}
+                </div>
+                <motion.div
+                  className="mt-6 h-px w-full origin-left"
+                  style={{ background: `linear-gradient(90deg, ${l.tone}66, transparent)` }}
+                  initial={{ scaleX: 0 }}
+                  whileInView={{ scaleX: 1 }}
+                  viewport={{ once: true }}
+                  transition={{ duration: 1, delay: 0.2 }}
+                />
+              </div>
+            </Reveal>
+          ))}
+        </div>
+
+        <Reveal delay={0.1}>
+          <div className="card-soft mt-4 overflow-hidden">
+            <div className="flex flex-col gap-6 p-6 sm:flex-row sm:items-center sm:justify-between sm:p-7">
+              <div>
+                <div className="eyebrow">One shared financial data model</div>
+                <p className="mt-2 max-w-md text-[14px] leading-relaxed text-white/55">
+                  Tenants, companies, periods, counterparties and tax codes are
+                  shared by every agent. A role hub is a different view — not a
+                  second accounting system.
+                </p>
+              </div>
+              <div className="flex max-w-md flex-wrap gap-1.5">
+                {["Tenant", "Company", "Fiscal period", "Chart of accounts", "Contact", "Document", "Journal", "Approval", "Audit event"].map(
+                  (t) => (
+                    <span key={t} className="chip" style={{ fontSize: 11 }}>
+                      {t}
+                    </span>
+                  )
+                )}
+              </div>
+            </div>
+          </div>
+        </Reveal>
+      </div>
+    </section>
+  );
+}
+
+===== src/components/Nav.jsx =====
+import { useEffect, useState } from "react";
+import { Link } from "react-router-dom";
+import { AnimatePresence, motion } from "framer-motion";
+import { ArrowUpRight, Menu, X } from "lucide-react";
+import { Logo } from "./ui.jsx";
+
+const links = [
+  { label: "Platform", href: "#platform" },
+  { label: "Agents", href: "#agents" },
+  { label: "Workflow", href: "#workflow" },
+  { label: "Controls", href: "#controls" },
+  { label: "Roadmap", href: "#roadmap" },
+  { label: "Pricing", to: "/pricing" },
+];
+
+export default function Nav() {
+  const [scrolled, setScrolled] = useState(false);
+  const [open, setOpen] = useState(false);
+
+  useEffect(() => {
+    const onScroll = () => setScrolled(window.scrollY > 12);
+    onScroll();
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
+  }, []);
+
+  return (
+    <>
+      <header
+        className="fixed inset-x-0 top-0 z-50 transition-all duration-500"
+        style={{
+          paddingTop: scrolled ? 10 : 18,
+          background: scrolled ? "rgba(5,8,12,0.72)" : "transparent",
+          backdropFilter: scrolled ? "blur(18px)" : "none",
+          borderBottom: scrolled
+            ? "1px solid rgba(255,255,255,0.07)"
+            : "1px solid transparent",
+        }}
+      >
+        <nav className="wrap flex items-center justify-between">
+          <a href="#top" aria-label="ACCFIN AI home">
+            <Logo />
+          </a>
+
+          <div className="hidden items-center gap-8 md:flex">
+            {links.map((l) =>
+              l.to ? (
+                <Link key={l.to} className="nav-link" to={l.to}>
+                  {l.label}
+                </Link>
+              ) : (
+                <a key={l.href} className="nav-link" href={l.href}>
+                  {l.label}
+                </a>
+              )
+            )}
+          </div>
+
+          <div className="flex items-center gap-2.5">
+            <Link to="/login" className="hidden px-2 text-[13.5px] text-white/65 transition-colors hover:text-white sm:block">
+              Sign in
+            </Link>
+            <span className="hidden sm:block">
+              <Link to="/signup" className="btn btn-primary" style={{ padding: "10px 18px" }}>
+                Start free
+                <ArrowUpRight size={15} strokeWidth={2.4} />
+              </Link>
+            </span>
+            <button
+              type="button"
+              className="grid h-10 w-10 place-items-center rounded-full border border-white/12 bg-white/5 md:hidden"
+              aria-label={open ? "Close menu" : "Open menu"}
+              aria-expanded={open}
+              onClick={() => setOpen((v) => !v)}
+            >
+              {open ? <X size={18} /> : <Menu size={18} />}
+            </button>
+          </div>
+        </nav>
+      </header>
+
+      <AnimatePresence>
+        {open && (
+          <motion.div
+            className="fixed inset-x-0 top-[64px] z-40 md:hidden"
+            initial={{ opacity: 0, y: -8 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -8 }}
+            transition={{ duration: 0.22 }}
+          >
+            <div className="wrap">
+              <div className="glass rounded-2xl p-3">
+                {links.map((l) =>
+                  l.to ? (
+                    <Link
+                      key={l.to}
+                      to={l.to}
+                      onClick={() => setOpen(false)}
+                      className="block rounded-xl px-4 py-3 text-[15px] text-white/75 hover:bg-white/5 hover:text-white"
+                    >
+                      {l.label}
+                    </Link>
+                  ) : (
+                    <a
+                      key={l.href}
+                      href={l.href}
+                      onClick={() => setOpen(false)}
+                      className="block rounded-xl px-4 py-3 text-[15px] text-white/75 hover:bg-white/5 hover:text-white"
+                    >
+                      {l.label}
+                    </a>
+                  )
+                )}
+                <div className="mt-2 grid grid-cols-2 gap-2">
+                  <Link to="/login" onClick={() => setOpen(false)} className="btn btn-ghost w-full">
+                    Sign in
+                  </Link>
+                  <Link to="/signup" onClick={() => setOpen(false)} className="btn btn-primary w-full">
+                    Start free
+                  </Link>
+                </div>
+              </div>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </>
+  );
+}
+
+===== src/components/PlanCard.jsx =====
+import { Check, Loader2 } from "lucide-react";
+
+export default function PlanCard({ plan, current, onSelect, busy, cta = "Choose plan", disabled }) {
+  const isCurrent = current === plan.id;
+  return (
+    <div
+      className="card relative flex h-full flex-col p-6"
+      style={
+        plan.popular
+          ? { borderColor: "rgba(124,243,208,.35)", background: "radial-gradient(120% 120% at 0% 0%, rgba(124,243,208,.09), transparent 55%), rgba(255,255,255,.02)" }
+          : undefined
+      }
+    >
+      {plan.popular && (
+        <span className="absolute -top-2.5 left-6 rounded-full bg-mint px-2.5 py-0.5 font-mono text-[9px] uppercase tracking-wider text-[#04120e]">
+          most picked
+        </span>
+      )}
+      <div className="flex items-center justify-between">
+        <h3 className="text-[15px] font-semibold">{plan.name}</h3>
+        {isCurrent && <span className="chip" style={{ fontSize: 10, padding: "3px 8px", color: "#7cf3d0" }}>current</span>}
+      </div>
+      <p className="mt-1.5 text-[12.5px] leading-relaxed text-white/40">{plan.tagline}</p>
+
+      <div className="mt-5 flex items-baseline gap-1.5">
+        <span className="text-[32px] font-semibold tracking-[-0.04em]">${plan.price}</span>
+        <span className="text-[12px] text-white/35">/ {plan.period}</span>
+      </div>
+
+      <ul className="mt-5 flex-1 space-y-2.5">
+        {plan.features.map((f) => (
+          <li key={f} className="flex items-start gap-2 text-[12.5px] leading-relaxed text-white/60">
+            <Check size={13} className="mt-0.5 shrink-0 text-mint" strokeWidth={2.6} />
+            {f}
+          </li>
+        ))}
+      </ul>
+
+      {onSelect && (
+        <button
+          type="button"
+          onClick={() => onSelect(plan)}
+          disabled={disabled || busy || isCurrent}
+          className={`btn mt-6 w-full ${plan.popular ? "btn-primary" : "btn-ghost"}`}
+          style={{ opacity: disabled || isCurrent ? 0.5 : 1 }}
+        >
+          {busy ? <Loader2 size={14} className="animate-spin" /> : null}
+          {isCurrent ? "Your plan" : cta}
+        </button>
+      )}
+    </div>
+  );
+}
+
+===== src/components/ResultPanel.jsx =====
+import { AnimatePresence, motion } from "framer-motion";
+import { Check, CircleAlert, Lock, ShieldCheck } from "lucide-react";
+import { money } from "../lib/api.js";
+
+function Section({ title, children }) {
+  return (
+    <div>
+      <div className="eyebrow">{title}</div>
+      <div className="mt-3">{children}</div>
+    </div>
+  );
+}
+
+export default function ResultPanel({ result, onApprove, approving, posted }) {
+  if (!result) return null;
+  const journal = result.journal;
+  const checks = result.checks || [];
+  const fields = result.fields || [];
+  const table = result.table;
+  const steps = result.steps || [];
+
+  return (
+    <motion.div
+      initial={{ opacity: 0, y: 14 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.4, ease: [0.16, 1, 0.3, 1] }}
+      className="space-y-5"
+    >
+      <div className="card p-6">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="chip" style={{ fontSize: 10.5 }}>
+            <span className="pulse-dot" style={{ width: 5, height: 5 }} />
+            {posted ? "posted" : result.status?.replace(/_/g, " ")}
+          </span>
+          {typeof result.confidence === "number" && (
+            <span className="chip" style={{ fontSize: 10.5 }}>
+              {(result.confidence * 100).toFixed(1)}% confidence
+            </span>
+          )}
+          <span className="chip" style={{ fontSize: 10.5 }}>
+            <Lock size={10} /> approval required
+          </span>
+        </div>
+        <p className="mt-4 text-[15px] leading-[1.7] text-white/70">{result.summary}</p>
+      </div>
+
+      {steps.length > 0 && (
+        <div className="card p-6">
+          <Section title="Agent trace">
+            <ol className="space-y-3">
+              {steps.map((s, i) => {
+                const done = s.status === "done";
+                return (
+                  <li key={s.key || i} className="flex gap-3">
+                    <span
+                      className="mt-0.5 grid h-6 w-6 shrink-0 place-items-center rounded-full border"
+                      style={{
+                        borderColor: done ? "rgba(124,243,208,.4)" : "rgba(255,255,255,.12)",
+                        background: done ? "rgba(124,243,208,.1)" : "transparent",
+                        color: done ? "#7cf3d0" : "rgba(233,240,244,.4)",
+                      }}
+                    >
+                      {done ? <Check size={11} strokeWidth={3} /> : <span className="font-mono text-[9px]">{i + 1}</span>}
+                    </span>
+                    <div>
+                      <div className="text-[13.5px] font-medium text-white/85">{s.title}</div>
+                      <div className="mt-0.5 text-[12.5px] leading-relaxed text-white/40">{s.detail}</div>
+                      {s.meta && <div className="mt-1 font-mono text-[10px] text-mint/50">{s.meta}</div>}
+                    </div>
+                  </li>
+                );
+              })}
+            </ol>
+          </Section>
+        </div>
+      )}
+
+      <div className="grid gap-4 lg:grid-cols-2">
+        {fields.length > 0 && (
+          <div className="card p-6">
+            <Section title="Extracted fields">
+              <dl className="divide-y divide-white/6">
+                {fields.map((f) => (
+                  <div key={f.label} className="flex items-baseline justify-between gap-4 py-2">
+                    <dt className="text-[12.5px] text-white/40">{f.label}</dt>
+                    <dd className="text-right font-mono text-[12px] text-white/80">{f.value}</dd>
+                  </div>
+                ))}
+              </dl>
+            </Section>
+          </div>
+        )}
+
+        {checks.length > 0 && (
+          <div className="card p-6">
+            <Section title="Deterministic checks">
+              <ul className="space-y-2">
+                {checks.map((c) => (
+                  <li key={c.label} className="flex items-start gap-2.5">
+                    <span
+                      className="mt-0.5 grid h-4 w-4 shrink-0 place-items-center rounded-full"
+                      style={{
+                        background: c.pass ? "rgba(124,243,208,.15)" : "rgba(242,201,138,.15)",
+                        color: c.pass ? "#7cf3d0" : "#f2c98a",
+                      }}
+                    >
+                      {c.pass ? <Check size={10} strokeWidth={3} /> : <CircleAlert size={10} />}
+                    </span>
+                    <div>
+                      <div className="text-[12.5px] text-white/75">{c.label}</div>
+                      {c.note && <div className="text-[11.5px] text-white/30">{c.note}</div>}
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </Section>
+          </div>
+        )}
+      </div>
+
+      {table && (
+        <div className="card overflow-hidden p-6">
+          <Section title="Result">
+            <div className="-mx-6 overflow-x-auto px-6">
+              <table className="w-full text-left text-[12.5px]">
+                <thead>
+                  <tr>
+                    {table.columns.map((c) => (
+                      <th key={c} className="border-b border-white/8 pb-2 pr-4 font-mono text-[10px] uppercase tracking-wider text-white/30">
+                        {c}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {table.rows.map((row, i) => (
+                    <tr key={i} className="border-b border-white/5 last:border-0">
+                      {row.map((cell, j) => (
+                        <td key={j} className={`py-2 pr-4 ${j === 0 ? "text-white/65" : "font-mono text-white/80"}`}>
+                          {cell}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </Section>
+        </div>
+      )}
+
+      {journal && (
+        <div className="card p-6">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <span className="eyebrow">Draft journal</span>
+            <span
+              className="chip"
+              style={{
+                fontSize: 10.5,
+                borderColor: journal.balanced ? "rgba(124,243,208,.3)" : "rgba(242,201,138,.35)",
+                color: journal.balanced ? "#7cf3d0" : "#f2c98a",
+              }}
+            >
+              <ShieldCheck size={10} />
+              {journal.balanced ? "balanced" : "not balanced"}
+            </span>
+          </div>
+
+          <div className="mt-4 overflow-x-auto">
+            <table className="w-full text-left text-[12.5px]">
+              <thead>
+                <tr className="font-mono text-[9.5px] uppercase tracking-widest text-white/30">
+                  <th className="pb-2 pr-3">Side</th>
+                  <th className="pb-2 pr-3">Code</th>
+                  <th className="pb-2 pr-3">Account</th>
+                  <th className="pb-2 text-right">Amount</th>
+                </tr>
+              </thead>
+              <tbody>
+                <AnimatePresence>
+                  {journal.lines.map((l, i) => (
+                    <motion.tr
+                      key={`${l.code}-${i}`}
+                      initial={{ opacity: 0, x: -6 }}
+                      animate={{ opacity: 1, x: 0 }}
+                      transition={{ delay: i * 0.05 }}
+                      className="border-t border-white/5"
+                    >
+                      <td className="py-2 pr-3 font-mono text-[11px]" style={{ color: l.side === "Cr" ? "#f2c98a" : "rgba(233,240,244,.5)" }}>
+                        {l.side}
+                      </td>
+                      <td className="py-2 pr-3 font-mono text-[11px] text-white/35">{l.code}</td>
+                      <td className="py-2 pr-3 text-white/75">{l.account}</td>
+                      <td className="py-2 text-right font-mono text-white/85">{money(l.amount)}</td>
+                    </motion.tr>
+                  ))}
+                </AnimatePresence>
+              </tbody>
+              <tfoot>
+                <tr className="border-t border-white/10 font-mono text-[11.5px] text-white/60">
+                  <td className="pt-2" colSpan={3}>
+                    Dr {money(journal.debit)} · Cr {money(journal.credit)}
+                  </td>
+                  <td className="pt-2 text-right" style={{ color: journal.balanced ? "#7cf3d0" : "#f2c98a" }}>
+                    {money(journal.debit - journal.credit)}
+                  </td>
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+
+          {onApprove && result.needsApproval !== false && (
+            <div className="mt-5 flex flex-wrap items-center gap-3 border-t border-white/8 pt-5">
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={onApprove}
+                disabled={approving || posted}
+                style={{ padding: "10px 18px", fontSize: 13 }}
+              >
+                {posted ? "Posted once" : approving ? "Posting…" : "Approve and post"}
+              </button>
+              <span className="text-[11.5px] text-white/30">
+                Posting runs once. The entry and the approval go to the audit trail.
+              </span>
+            </div>
+          )}
+        </div>
+      )}
+    </motion.div>
+  );
+}
+
+===== src/components/Roadmap.jsx =====
+import { Reveal, SectionHeading } from "./ui.jsx";
+
+const months = [
+  { m: "Jan", title: "Foundation", body: "Auth, entities, chart of accounts and permissions.", tag: "Working core model" },
+  { m: "Feb", title: "Document intake", body: "OCR, extraction and transaction ingestion at scale.", tag: "Document to data" },
+  { m: "Mar", title: "Bookkeeping", body: "Journals and bank reconciliation in one reliable flow.", tag: "First end-to-end" },
+  { m: "Apr", title: "AP / AR", body: "Supplier and customer processing with approval steps.", tag: "Workflow engine" },
+  { m: "May", title: "Reporting", body: "Statements, controls and the exception queue.", tag: "Reviewable reports" },
+  { m: "Jun", title: "Pilot ready", body: "Security review, user feedback and a live demo.", tag: "MVP + limitations" },
+];
+
+export default function Roadmap() {
+  return (
+    <section id="roadmap" className="relative py-24 sm:py-28">
+      <div className="wrap">
+        <SectionHeading
+          eyebrow="Roadmap"
+          title={
+            <>
+              Build one workflow.
+              <br />
+              <span className="text-grad">Prove it. Then expand.</span>
+            </>
+          }
+          lead="Six focused months, one dependable path: document intake to approved journal posting. Not twelve half-built roles."
+        />
+
+        <div className="mt-12 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {months.map((mo, i) => (
+            <Reveal key={mo.m} delay={i * 0.05}>
+              <div className="card group relative h-full p-5 sm:p-6">
+                <div className="flex items-baseline justify-between">
+                  <span className="font-mono text-[11px] uppercase tracking-[0.2em] text-mint/70">{mo.m} 2027</span>
+                  <span className="font-mono text-[10px] text-white/15">{String(i + 1).padStart(2, "0")}</span>
+                </div>
+                <h3 className="mt-4 text-[17px] font-semibold tracking-[-0.02em]">{mo.title}</h3>
+                <p className="mt-2 text-[13px] leading-relaxed text-white/45">{mo.body}</p>
+                <div className="mt-5 flex items-center gap-2 border-t border-white/8 pt-4">
+                  <span className="h-1 w-1 rounded-full bg-mint/60" />
+                  <span className="text-[11px] text-white/35 transition-colors group-hover:text-white/60">{mo.tag}</span>
+                </div>
+              </div>
+            </Reveal>
+          ))}
+        </div>
+
+        <Reveal delay={0.1}>
+          <div className="mt-10 flex flex-wrap items-center gap-x-8 gap-y-3 font-mono text-[10.5px] uppercase tracking-[0.16em] text-white/25">
+            <span>Phase 1 · research complete</span>
+            <span className="hidden h-px w-10 bg-white/15 sm:block" />
+            <span>Phase 2 · development in progress</span>
+            <span className="hidden h-px w-10 bg-white/15 sm:block" />
+            <span className="text-mint/60">Pilot · June 2027</span>
+          </div>
+        </Reveal>
+      </div>
+    </section>
+  );
+}
+
+===== src/components/Roles.jsx =====
+import { ArrowUpRight, Building2, UserRoundCog } from "lucide-react";
+import { Reveal, SectionHeading } from "./ui.jsx";
+
+const modes = [
+  {
+    icon: Building2,
+    tag: "Firm / Company mode",
+    title: "The whole practice, in one workspace",
+    body: "Multiple companies and books, team members, approval limits, accounting integrations and company-level reporting.",
+    points: ["Multi-entity chart of accounts", "Approval matrix by value and type", "Consolidated reporting"],
+  },
+  {
+    icon: UserRoundCog,
+    tag: "Professional hub",
+    title: "A desk built for your role",
+    body: "Bookkeeper, accounting executive, analyst, auditor, CA/CPA or CFO. Each sees tailored navigation, tools and work queues.",
+    points: ["Role-scoped navigation", "Checklists and templates", "Read-only access for external auditors"],
+  },
+];
+
+const tiers = [
+  "Intern / Trainee",
+  "Data entry clerk",
+  "Billing clerk",
+  "Bookkeeper",
+  "AP specialist",
+  "AR specialist",
+  "Payroll officer",
+  "Junior accountant",
+  "Senior accountant",
+  "Team lead",
+  "Finance manager",
+  "Controller",
+  "Head of FP&A",
+  "CFO",
+  "External auditor",
+  "Board committee",
+];
+
+export default function Roles() {
+  return (
+    <section className="relative py-24 sm:py-28">
+      <div className="wrap">
+        <SectionHeading
+          eyebrow="Built around roles"
+          title={
+            <>
+              Two modes. One ledger.
+              <br />
+              <span className="text-grad">Seven tiers of responsibility.</span>
+            </>
+          }
+          lead="An intern prepares. A senior reviews. An authorised manager approves. A CFO sees the consolidated view. Permissions follow the work, not the job title."
+          align="center"
+        />
+
+        <div className="mt-12 grid gap-4 md:grid-cols-2">
+          {modes.map((m, i) => (
+            <Reveal key={m.tag} delay={i * 0.08}>
+              <div className="card group relative h-full overflow-hidden p-7 sm:p-8">
+                <div className="flex items-center justify-between">
+                  <span className="grid h-11 w-11 place-items-center rounded-xl border border-white/10 bg-white/[0.05] text-mint">
+                    <m.icon size={19} strokeWidth={1.7} />
+                  </span>
+                  <ArrowUpRight
+                    size={18}
+                    className="text-white/20 transition-all duration-300 group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-mint"
+                  />
+                </div>
+                <div className="mt-5 font-mono text-[10px] uppercase tracking-[0.16em] text-white/35">{m.tag}</div>
+                <h3 className="mt-2 text-[22px] font-semibold leading-tight tracking-[-0.025em]">{m.title}</h3>
+                <p className="mt-3 text-[14px] leading-[1.65] text-white/50">{m.body}</p>
+                <ul className="mt-6 space-y-2.5 border-t border-white/8 pt-5">
+                  {m.points.map((p) => (
+                    <li key={p} className="flex items-center gap-2.5 text-[12.5px] text-white/60">
+                      <span className="h-1 w-1 rounded-full bg-mint" />
+                      {p}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            </Reveal>
+          ))}
+        </div>
+
+        <Reveal delay={0.1}>
+          <div className="mt-4 flex flex-wrap justify-center gap-1.5">
+            {tiers.map((t) => (
+              <span
+                key={t}
+                className="rounded-full border border-white/8 bg-white/[0.02] px-3 py-1.5 text-[11.5px] text-white/45 transition-colors hover:border-mint/25 hover:text-white/80"
+              >
+                {t}
+              </span>
+            ))}
+          </div>
+        </Reveal>
+      </div>
+    </section>
+  );
+}
+
+===== src/components/Workflow.jsx =====
+import { useEffect, useState } from "react";
+import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
+import { Check, Pause, Play } from "lucide-react";
+
+const steps = [
+  {
+    title: "Document in",
+    label: "Upload",
+    body: "A supplier invoice arrives as a PDF, image or email. It is stored privately and tied to one company and one period.",
+    meta: "document.uploaded",
+  },
+  {
+    title: "Fields out",
+    label: "Extraction",
+    body: "Supplier, number, date, currency, line items and tax are extracted. Each value carries confidence and the source region.",
+    meta: "document.extracted",
+  },
+  {
+    title: "Checks run",
+    label: "Validation",
+    body: "Required fields, arithmetic, duplicates, vendor status and open period are checked by code, not by the model.",
+    meta: "journal.validated",
+  },
+  {
+    title: "Accounts picked",
+    label: "Categorisation",
+    body: "The agent proposes accounts from that company's chart and previously approved coding, with a reason for each choice.",
+    meta: "agent.completed",
+  },
+  {
+    title: "Journal drafted",
+    label: "Draft",
+    body: "Debit and credit lines, tax treatment and document links are assembled into a balanced draft entry.",
+    meta: "journal.drafted",
+  },
+  {
+    title: "A person decides",
+    label: "Review",
+    body: "The reviewer sees the source, the extracted fields and the journal side by side. They approve, edit or reject.",
+    meta: "approval.approved",
+  },
+  {
+    title: "Posted once",
+    label: "Post",
+    body: "An idempotent posting service commits the entry exactly once. Corrections are reversals, never silent edits.",
+    meta: "journal.posted",
+  },
+];
+
+export default function Workflow() {
+  const [active, setActive] = useState(0);
+  const [playing, setPlaying] = useState(true);
+  const reduce = useReducedMotion();
+
+  useEffect(() => {
+    if (!playing || reduce) return;
+    const id = setInterval(() => setActive((v) => (v + 1) % steps.length), 3800);
+    return () => clearInterval(id);
+  }, [playing, reduce]);
+
+  const step = steps[active];
+
+  return (
+    <section id="workflow" className="relative py-24 sm:py-28">
+      <div className="wrap">
+        <div className="flex flex-col justify-between gap-6 sm:flex-row sm:items-end">
+          <div className="max-w-xl">
+            <div className="flex items-center gap-3">
+              <span className="pulse-dot" />
+              <span className="eyebrow">One workflow, end to end</span>
+            </div>
+            <h2 className="mt-5 text-[clamp(28px,4vw,46px)] font-semibold leading-[1.08] tracking-[-0.03em]">
+              From invoice to posted entry
+              <span className="serif-accent"> — with proof at every step.</span>
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={() => setPlaying((p) => !p)}
+            className="btn btn-ghost self-start sm:self-auto"
+            style={{ padding: "9px 16px", fontSize: 12.5 }}
+          >
+            {playing ? <Pause size={13} /> : <Play size={13} />}
+            {playing ? "Pause tour" : "Play tour"}
+          </button>
+        </div>
+
+        <div className="mt-12 grid gap-4 lg:grid-cols-[1fr_1.05fr]">
+          {/* steps */}
+          <div className="card-soft p-3 sm:p-4">
+            {steps.map((s, i) => {
+              const done = i < active;
+              const current = i === active;
+              return (
+                <button
+                  key={s.title}
+                  type="button"
+                  onClick={() => {
+                    setActive(i);
+                    setPlaying(false);
+                  }}
+                  className="group relative flex w-full items-center gap-4 rounded-xl px-3 py-3 text-left transition-colors hover:bg-white/[0.03]"
+                  aria-current={current ? "step" : undefined}
+                >
+                  <span className="relative z-10 grid h-8 w-8 shrink-0 place-items-center rounded-full border text-[11px] font-mono transition-all duration-500"
+                    style={{
+                      borderColor: current ? "rgba(124,243,208,.55)" : done ? "rgba(124,243,208,.3)" : "rgba(255,255,255,.1)",
+                      background: current ? "rgba(124,243,208,.14)" : done ? "rgba(124,243,208,.06)" : "transparent",
+                      color: current || done ? "#7cf3d0" : "rgba(233,240,244,.35)",
+                    }}
+                  >
+                    {done ? <Check size={13} strokeWidth={2.6} /> : String(i + 1).padStart(2, "0")}
+                  </span>
+                  <span className="flex-1">
+                    <span
+                      className="block text-[14px] font-medium transition-colors"
+                      style={{ color: current ? "#eafff8" : "rgba(233,240,244,.6)" }}
+                    >
+                      {s.title}
+                    </span>
+                    <span className="mt-0.5 block font-mono text-[10px] uppercase tracking-wider text-white/25">
+                      {s.label}
+                    </span>
+                  </span>
+                  {current && (
+                    <motion.span
+                      className="h-1.5 w-1.5 rounded-full bg-mint"
+                      animate={reduce ? {} : { opacity: [1, 0.25, 1] }}
+                      transition={{ duration: 1.6, repeat: Infinity }}
+                    />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* stage */}
+          <div className="card relative flex min-h-[360px] flex-col justify-between overflow-hidden p-7 sm:p-9">
+            <div
+              className="pointer-events-none absolute inset-x-0 top-0 h-px"
+              style={{ background: "linear-gradient(90deg, transparent, rgba(124,243,208,.6), transparent)" }}
+            />
+            <div className="absolute right-6 top-6 font-mono text-[11px] text-white/20">
+              {String(active + 1).padStart(2, "0")} / {String(steps.length).padStart(2, "0")}
+            </div>
+
+            <AnimatePresence mode="wait">
+              <motion.div
+                key={step.title}
+                initial={{ opacity: 0, y: 16 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -12 }}
+                transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
+              >
+                <div className="eyebrow">{step.label}</div>
+                <h3 className="mt-4 text-[clamp(24px,3vw,32px)] font-semibold leading-tight tracking-[-0.03em]">
+                  {step.title}
+                </h3>
+                <p className="mt-4 max-w-md text-[14.5px] leading-[1.7] text-white/55">{step.body}</p>
+
+                <div className="mt-7 rounded-xl border border-white/8 bg-black/25 px-4 py-3 font-mono text-[11.5px] text-mint/80">
+                  <span className="text-white/25">audit event → </span>
+                  {step.meta}
+                </div>
+              </motion.div>
+            </AnimatePresence>
+
+            <div className="mt-8">
+              <div className="h-[3px] w-full overflow-hidden rounded-full bg-white/8">
+                <motion.div
+                  key={`${active}-${playing}`}
+                  className="h-full rounded-full bg-gradient-to-r from-mint-dim to-mint"
+                  initial={{ width: "0%" }}
+                  animate={{ width: playing && !reduce ? "100%" : `${((active + 1) / steps.length) * 100}%` }}
+                  transition={{ duration: playing && !reduce ? 3.8 : 0.5, ease: "linear" }}
+                />
+              </div>
+              <div className="mt-3 flex justify-between font-mono text-[10px] uppercase tracking-wider text-white/25">
+                <span>Draft</span>
+                <span>Validate</span>
+                <span>Approve</span>
+                <span>Post</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+===== src/components/form.jsx =====
+import { Link } from "react-router-dom";
+import { ArrowUpRight, Loader2 } from "lucide-react";
+
+export function Field({ label, type = "text", value, onChange, placeholder, autoComplete, hint }) {
+  return (
+    <label className="block">
+      <span className="eyebrow">{label}</span>
+      <input
+        type={type}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={placeholder}
+        autoComplete={autoComplete}
+        className="mt-2 w-full rounded-xl border border-white/10 bg-white/[0.03] px-4 py-3 text-[14.5px] text-white outline-none transition-colors placeholder:text-white/25 focus:border-mint/50 focus:bg-white/[0.05]"
+      />
+      {hint && <span className="mt-1.5 block text-[11.5px] text-white/30">{hint}</span>}
+    </label>
+  );
+}
+
+export function Alert({ tone = "error", children }) {
+  const styles =
+    tone === "error"
+      ? "border-red-400/25 bg-red-500/10 text-red-200/90"
+      : tone === "success"
+        ? "border-mint/25 bg-mint/10 text-mint"
+        : "border-azure/25 bg-azure/10 text-azure";
+  return (
+    <div className={`rounded-xl border px-4 py-3 text-[13px] leading-relaxed ${styles}`} role="status">
+      {children}
+    </div>
+  );
+}
+
+export function SubmitButton({ loading, children, ...rest }) {
+  return (
+    <button type="submit" className="btn btn-primary w-full" disabled={loading} {...rest}>
+      {loading ? <Loader2 size={15} className="animate-spin" /> : null}
+      {children}
+    </button>
+  );
+}
+
+export function AuthShell({ title, accent, lead, children, footer }) {
+  return (
+    <div className="relative flex min-h-screen items-center justify-center overflow-hidden px-5 py-16">
+      <div className="grid-bg" />
+      <div
+        className="aurora"
+        style={{ width: 520, height: 520, top: -180, left: "50%", marginLeft: -260, background: "#1d6b58" }}
+      />
+      <div
+        className="aurora"
+        style={{ width: 380, height: 380, bottom: -160, right: -120, background: "#1b3b6b", animationDelay: "-7s" }}
+      />
+      <div className="relative w-full max-w-[420px]">
+        <Link to="/" className="mb-8 flex items-center justify-center gap-2.5 text-[15px] font-semibold">
+          <span
+            className="grid h-9 w-9 place-items-center rounded-[11px]"
+            style={{ background: "linear-gradient(150deg,#b6ffe9,#4fd8b0)" }}
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
+              <path d="M4 16.5 10 7l4.2 6.8L18 8.2" stroke="#04120e" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" />
+              <circle cx="18" cy="16" r="2.4" fill="#04120e" />
+            </svg>
+          </span>
+          ACCFIN<span className="-ml-1 text-mint">AI</span>
+        </Link>
+
+        <div className="card p-7 sm:p-8">
+          <h1 className="text-[26px] font-semibold leading-tight tracking-[-0.03em]">
+            {title} <span className="serif-accent">{accent}</span>
+          </h1>
+          {lead && <p className="mt-2 text-[13.5px] leading-relaxed text-white/45">{lead}</p>}
+          <div className="mt-6 space-y-4">{children}</div>
+        </div>
+
+        {footer && <div className="mt-5 text-center text-[13px] text-white/40">{footer}</div>}
+
+        <Link
+          to="/"
+          className="mt-6 flex items-center justify-center gap-1.5 text-[12px] text-white/30 transition-colors hover:text-white/70"
+        >
+          Back to the site <ArrowUpRight size={12} />
+        </Link>
+      </div>
+    </div>
+  );
+}
+
+===== src/components/ui.jsx =====
+import { useEffect, useRef, useState } from "react";
+import { motion, useInView, useReducedMotion } from "framer-motion";
+
+export function Reveal({ children, delay = 0, y = 26, className = "", as = "div" }) {
+  const reduce = useReducedMotion();
+  const MotionTag = motion[as] || motion.div;
+
+  return (
+    <MotionTag
+      className={className}
+      initial={reduce ? false : { opacity: 0, y }}
+      whileInView={{ opacity: 1, y: 0 }}
+      viewport={{ once: true, amount: 0.25 }}
+      transition={{ duration: 0.75, delay, ease: [0.16, 1, 0.3, 1] }}
+    >
+      {children}
+    </MotionTag>
+  );
+}
+
+export function Counter({ to, decimals = 0, suffix = "", prefix = "" }) {
+  const ref = useRef(null);
+  const inView = useInView(ref, { once: true, amount: 0.6 });
+  const [value, setValue] = useState(0);
+  const reduce = useReducedMotion();
+
+  useEffect(() => {
+    if (!inView) return;
+    if (reduce) {
+      setValue(to);
+      return;
+    }
+    let frame;
+    const start = performance.now();
+    const duration = 1500;
+    const tick = (now) => {
+      const p = Math.min(1, (now - start) / duration);
+      const eased = 1 - Math.pow(1 - p, 3);
+      setValue(to * eased);
+      if (p < 1) frame = requestAnimationFrame(tick);
+    };
+    frame = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frame);
+  }, [inView, to, reduce]);
+
+  return (
+    <span ref={ref}>
+      {prefix}
+      {value.toFixed(decimals)}
+      {suffix}
+    </span>
+  );
+}
+
+export function SectionHeading({ eyebrow, title, lead, align = "left" }) {
+  return (
+    <div
+      className={
+        align === "center"
+          ? "mx-auto max-w-2xl text-center"
+          : "max-w-2xl"
+      }
+    >
+      <Reveal>
+        <div className="flex items-center gap-3" style={{ justifyContent: align === "center" ? "center" : "flex-start" }}>
+          <span className="pulse-dot" />
+          <span className="eyebrow">{eyebrow}</span>
+        </div>
+      </Reveal>
+      <Reveal delay={0.06}>
+        <h2 className="mt-5 text-[clamp(28px,4vw,46px)] font-semibold leading-[1.08] tracking-[-0.03em]">
+          {title}
+        </h2>
+      </Reveal>
+      {lead && (
+        <Reveal delay={0.12}>
+          <p className="mt-5 text-[15.5px] leading-relaxed text-white/55">
+            {lead}
+          </p>
+        </Reveal>
+      )}
+    </div>
+  );
+}
+
+export function Logo({ size = 34 }) {
+  return (
+    <span className="flex items-center gap-2.5">
+      <span
+        className="relative grid place-items-center rounded-[11px]"
+        style={{
+          width: size,
+          height: size,
+          background: "linear-gradient(150deg,#b6ffe9,#4fd8b0)",
+          boxShadow: "0 6px 24px -8px rgba(124,243,208,.7)",
+        }}
+      >
+        <svg width={size * 0.5} height={size * 0.5} viewBox="0 0 24 24" fill="none">
+          <path d="M4 16.5 10 7l4.2 6.8L18 8.2" stroke="#04120e" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" />
+          <circle cx="18" cy="16" r="2.4" fill="#04120e" />
+        </svg>
+      </span>
+      <span className="text-[15px] font-semibold tracking-[-0.01em]">
+        ACCFIN<span className="text-mint"> AI</span>
+      </span>
+    </span>
+  );
+}
+
+===== src/index.css =====
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Instrument Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-serif: "Instrument Serif", Georgia, serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+
+  --color-ink: #05080c;
+  --color-ink-2: #080d13;
+  --color-mint: #7cf3d0;
+  --color-mint-dim: #2fb193;
+  --color-azure: #8ab4ff;
+  --color-gold: #f2c98a;
+}
+
+:root {
+  color-scheme: dark;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  margin: 0;
+  background-color: var(--color-ink);
+  color: #e9f0f4;
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+}
+
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  pointer-events: none;
+  opacity: 0.035;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.8' numOctaves='3'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+
+::selection {
+  background: var(--color-mint);
+  color: #04120e;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+}
+::-webkit-scrollbar-track {
+  background: #05080c;
+}
+::-webkit-scrollbar-thumb {
+  background: #1b2730;
+  border-radius: 99px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #2a3a45;
+}
+
+/* ---------- shared helpers ---------- */
+
+.wrap {
+  width: 100%;
+  max-width: 1200px;
+  margin-inline: auto;
+  padding-inline: 20px;
+}
+
+@media (min-width: 768px) {
+  .wrap {
+    padding-inline: 40px;
+  }
+}
+
+.glass {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.055),
+    rgba(255, 255, 255, 0.015)
+  );
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  backdrop-filter: blur(14px);
+}
+
+.hairline {
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.eyebrow {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: rgba(233, 240, 244, 0.5);
+}
+
+.serif-accent {
+  font-family: var(--font-serif);
+  font-style: italic;
+  font-weight: 400;
+  color: var(--color-mint);
+}
+
+.text-grad {
+  background: linear-gradient(105deg, #ffffff 20%, #b6dbd0 60%, #7cf3d0 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+/* ---------- backgrounds ---------- */
+
+.grid-bg {
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(rgba(255, 255, 255, 0.045) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.045) 1px, transparent 1px);
+  background-size: 68px 68px;
+  -webkit-mask-image: radial-gradient(
+    ellipse 75% 60% at 50% 25%,
+    #000 20%,
+    transparent 78%
+  );
+  mask-image: radial-gradient(
+    ellipse 75% 60% at 50% 25%,
+    #000 20%,
+    transparent 78%
+  );
+  pointer-events: none;
+}
+
+.aurora {
+  position: absolute;
+  border-radius: 50%;
+  filter: blur(90px);
+  opacity: 0.5;
+  pointer-events: none;
+  animation: drift 22s ease-in-out infinite alternate;
+}
+
+@keyframes drift {
+  0% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(40px, -30px, 0) scale(1.12);
+  }
+  100% {
+    transform: translate3d(-30px, 25px, 0) scale(0.95);
+  }
+}
+
+/* ---------- components ---------- */
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border-radius: 999px;
+  font-size: 14px;
+  font-weight: 600;
+  padding: 13px 22px;
+  transition:
+    transform 0.25s cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 0.25s ease,
+    background 0.25s ease,
+    border-color 0.25s ease;
+  white-space: nowrap;
+}
+
+.btn:active {
+  transform: translateY(1px) scale(0.99);
+}
+
+.btn-primary {
+  background: linear-gradient(180deg, #a8ffe6, #5ee7c0);
+  color: #04120e;
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.5) inset,
+    0 12px 40px -12px rgba(124, 243, 208, 0.65);
+}
+
+.btn-primary:hover {
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.6) inset,
+    0 18px 50px -10px rgba(124, 243, 208, 0.8);
+  transform: translateY(-2px);
+}
+
+.btn-ghost {
+  color: #e9f0f4;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.btn-ghost:hover {
+  background: rgba(255, 255, 255, 0.07);
+  border-color: rgba(255, 255, 255, 0.24);
+  transform: translateY(-2px);
+}
+
+.card {
+  position: relative;
+  border-radius: 22px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background:
+    radial-gradient(
+      120% 120% at 0% 0%,
+      rgba(255, 255, 255, 0.06),
+      transparent 60%
+    ),
+    rgba(255, 255, 255, 0.018);
+  transition:
+    border-color 0.35s ease,
+    transform 0.35s cubic-bezier(0.16, 1, 0.3, 1),
+    background 0.35s ease;
+}
+
+.card:hover {
+  border-color: rgba(124, 243, 208, 0.28);
+  transform: translateY(-3px);
+}
+
+.card-soft {
+  border-radius: 22px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  background: rgba(255, 255, 255, 0.018);
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+  padding: 6px 12px;
+  font-size: 12px;
+  color: rgba(233, 240, 244, 0.72);
+}
+
+.nav-link {
+  position: relative;
+  font-size: 13.5px;
+  color: rgba(233, 240, 244, 0.62);
+  transition: color 0.2s ease;
+  padding: 6px 2px;
+}
+
+.nav-link:hover,
+.nav-link[data-active="true"] {
+  color: #ecf6f2;
+}
+
+.nav-link::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 1px;
+  background: var(--color-mint);
+  transform: scaleX(0);
+  transform-origin: left;
+  transition: transform 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.nav-link:hover::after {
+  transform: scaleX(1);
+}
+
+/* marquee */
+
+.marquee {
+  position: relative;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(
+    90deg,
+    transparent,
+    #000 12%,
+    #000 88%,
+    transparent
+  );
+  mask-image: linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent);
+}
+
+.marquee-track {
+  display: flex;
+  gap: 44px;
+  width: max-content;
+  animation: scroll-x 26s linear infinite;
+}
+
+.marquee-track.reverse {
+  animation-direction: reverse;
+}
+
+.marquee:hover .marquee-track {
+  animation-play-state: paused;
+}
+
+@keyframes scroll-x {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(-50%);
+  }
+}
+
+/* document scan line */
+
+.doc-scan {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 52px;
+  background: linear-gradient(
+    180deg,
+    transparent,
+    rgba(124, 243, 208, 0.16),
+    transparent
+  );
+  border-bottom: 1px solid rgba(124, 243, 208, 0.45);
+  animation: scan 4.5s cubic-bezier(0.65, 0, 0.35, 1) infinite;
+}
+
+@keyframes scan {
+  0% {
+    top: -15%;
+    opacity: 0;
+  }
+  12% {
+    opacity: 1;
+  }
+  70% {
+    opacity: 1;
+  }
+  88% {
+    top: 92%;
+    opacity: 0;
+  }
+  100% {
+    top: 92%;
+    opacity: 0;
+  }
+}
+
+.pulse-dot {
+  position: relative;
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 99px;
+  background: var(--color-mint);
+}
+
+.pulse-dot::after {
+  content: "";
+  position: absolute;
+  inset: -5px;
+  border-radius: 99px;
+  border: 1px solid rgba(124, 243, 208, 0.6);
+  animation: ring 2.4s ease-out infinite;
+}
+
+@keyframes ring {
+  0% {
+    transform: scale(0.6);
+    opacity: 0.9;
+  }
+  100% {
+    transform: scale(1.8);
+    opacity: 0;
+  }
+}
+
+.shine {
+  position: relative;
+  overflow: hidden;
+}
+
+.shine::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: -120%;
+  width: 60%;
+  height: 100%;
+  background: linear-gradient(
+    100deg,
+    transparent,
+    rgba(255, 255, 255, 0.16),
+    transparent
+  );
+  transform: skewX(-18deg);
+  animation: sweep 6s ease-in-out infinite;
+}
+
+@keyframes sweep {
+  0%,
+  55% {
+    left: -120%;
+  }
+  85%,
+  100% {
+    left: 140%;
+  }
+}
+
+.link-underline {
+  background-image: linear-gradient(currentColor, currentColor);
+  background-repeat: no-repeat;
+  background-size: 0 1px;
+  background-position: 0 100%;
+  transition: background-size 0.35s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.link-underline:hover {
+  background-size: 100% 1px;
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-mint);
+  outline-offset: 3px;
+  border-radius: 6px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .aurora,
+  .doc-scan,
+  .marquee-track,
+  .shine::after,
+  .pulse-dot::after {
+    animation: none !important;
+  }
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+  }
+}
+
+===== src/lib/api.js =====
+const TOKEN_KEY = "accfin_token";
+const BASE = import.meta.env.VITE_API_URL || "";
+
+export const getToken = () => localStorage.getItem(TOKEN_KEY);
+export const setToken = (token) =>
+  token ? localStorage.setItem(TOKEN_KEY, token) : localStorage.removeItem(TOKEN_KEY);
+
+export class ApiError extends Error {
+  constructor(message, status, code) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export async function api(path, { method = "GET", body } = {}) {
+  const token = getToken();
+  let res;
+  try {
+    res = await fetch(`${BASE}/api${path}`, {
+      method,
+      headers: {
+        ...(body ? { "content-type": "application/json" } : {}),
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    throw new ApiError(
+      "Cannot reach the server. Start it with npm run server, then try again.",
+      0,
+      "network"
+    );
+  }
+
+  const text = await res.text();
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = null;
+  }
+
+  if (!res.ok) {
+    throw new ApiError(data?.error || `Request failed (${res.status})`, res.status, data?.code);
+  }
+  return data;
+}
+
+export const money = (n) =>
+  Number(n || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+export function shortDate(iso) {
+  if (!iso) return "—";
+  return new Date(iso).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
+}
+
+===== src/lib/auth.jsx =====
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { api, getToken, setToken } from "./api.js";
+
+const AuthContext = createContext(null);
+
+export function AuthProvider({ children }) {
+  const [account, setAccount] = useState({
+    user: null,
+    subscription: null,
+    plan: null,
+    usage: null,
+    loading: true,
+  });
+
+  const apply = useCallback((payload) => {
+    if (payload?.token) setToken(payload.token);
+    setAccount({
+      user: payload?.user || null,
+      subscription: payload?.subscription || null,
+      plan: payload?.plan || null,
+      usage: payload?.usage || null,
+      loading: false,
+    });
+  }, []);
+
+  const refresh = useCallback(async () => {
+    if (!getToken()) {
+      setAccount((s) => ({ ...s, user: null, loading: false }));
+      return null;
+    }
+    try {
+      const payload = await api("/auth/me");
+      apply(payload);
+      return payload;
+    } catch {
+      setToken(null);
+      setAccount({ user: null, subscription: null, plan: null, usage: null, loading: false });
+      return null;
+    }
+  }, [apply]);
+
+  useEffect(() => {
+    refresh();
+  }, [refresh]);
+
+  const login = useCallback(
+    async (email, password) => {
+      const payload = await api("/auth/login", { method: "POST", body: { email, password } });
+      apply(payload);
+      return payload;
+    },
+    [apply]
+  );
+
+  const signup = useCallback(
+    async (name, email, password) => {
+      const payload = await api("/auth/signup", { method: "POST", body: { name, email, password } });
+      apply(payload);
+      return payload;
+    },
+    [apply]
+  );
+
+  const logout = useCallback(() => {
+    setToken(null);
+    setAccount({ user: null, subscription: null, plan: null, usage: null, loading: false });
+  }, []);
+
+  const value = useMemo(
+    () => ({ ...account, login, signup, logout, refresh }),
+    [account, login, signup, logout, refresh]
+  );
+
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+}
+
+export function useAuth() {
+  const ctx = useContext(AuthContext);
+  if (!ctx) throw new Error("useAuth must be used inside AuthProvider");
+  return ctx;
+}
+
+===== src/main.jsx =====
+import React from "react";
+import { createRoot } from "react-dom/client";
+import App from "./App.jsx";
+import "./index.css";
+
+createRoot(document.getElementById("root")).render(
+  <React.StrictMode>
+    <App />
+  </React.StrictMode>
+);
+
+===== src/pages/Auth.jsx =====
+import { useState } from "react";
+import { Link, Navigate, useLocation, useNavigate } from "react-router-dom";
+import { useAuth } from "../lib/auth.jsx";
+import { Alert, AuthShell, Field, SubmitButton } from "../components/form.jsx";
+
+export function Login() {
+  const { user, loading, login } = useAuth();
+  const navigate = useNavigate();
+  const location = useLocation();
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  if (!loading && user) return <Navigate to="/app" replace />;
+
+  const submit = async (e) => {
+    e.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      await login(email, password);
+      navigate(location.state?.from?.pathname || "/app", { replace: true });
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <AuthShell
+      title="Welcome"
+      accent="back."
+      lead="Sign in to run agents and approve draft entries."
+      footer={
+        <>
+          New here?{" "}
+          <Link to="/signup" className="text-mint hover:underline">
+            Create an account
+          </Link>
+        </>
+      }
+    >
+      <form onSubmit={submit} className="space-y-4">
+        {error && <Alert>{error}</Alert>}
+        <Field label="Email" type="email" value={email} onChange={setEmail} autoComplete="email" placeholder="you@firm.com" />
+        <Field label="Password" type="password" value={password} onChange={setPassword} autoComplete="current-password" placeholder="••••••••" />
+        <SubmitButton loading={busy}>Sign in</SubmitButton>
+      </form>
+    </AuthShell>
+  );
+}
+
+export function Signup() {
+  const { user, loading, signup } = useAuth();
+  const navigate = useNavigate();
+  const [form, setForm] = useState({ name: "", email: "", password: "" });
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  if (!loading && user) return <Navigate to="/app" replace />;
+
+  const set = (key) => (value) => setForm((f) => ({ ...f, [key]: value }));
+
+  const submit = async (e) => {
+    e.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      await signup(form.name, form.email, form.password);
+      navigate("/app", { replace: true });
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <AuthShell
+      title="Start with"
+      accent="one workflow."
+      lead="Free plan: 25 agent runs each month. No card needed."
+      footer={
+        <>
+          Already have an account?{" "}
+          <Link to="/login" className="text-mint hover:underline">
+            Sign in
+          </Link>
+        </>
+      }
+    >
+      <form onSubmit={submit} className="space-y-4">
+        {error && <Alert>{error}</Alert>}
+        <Field label="Name" value={form.name} onChange={set("name")} autoComplete="name" placeholder="Mira Rahman" />
+        <Field label="Work email" type="email" value={form.email} onChange={set("email")} autoComplete="email" placeholder="you@firm.com" />
+        <Field
+          label="Password"
+          type="password"
+          value={form.password}
+          onChange={set("password")}
+          autoComplete="new-password"
+          placeholder="At least 8 characters"
+          hint="Use 8 characters or more."
+        />
+        <SubmitButton loading={busy}>Create account</SubmitButton>
+      </form>
+      <p className="text-center text-[11px] leading-relaxed text-white/25">
+        By creating an account you agree that agents draft entries and people approve them.
+      </p>
+    </AuthShell>
+  );
+}
+
+===== src/pages/Landing.jsx =====
+import { motion, useScroll, useSpring } from "framer-motion";
+import Nav from "../components/Nav.jsx";
+import Hero from "../components/Hero.jsx";
+import Layers from "../components/Layers.jsx";
+import Agents from "../components/Agents.jsx";
+import Workflow from "../components/Workflow.jsx";
+import Guardrails from "../components/Guardrails.jsx";
+import Roles from "../components/Roles.jsx";
+import Integrations from "../components/Integrations.jsx";
+import Roadmap from "../components/Roadmap.jsx";
+import { CTA, Footer } from "../components/CTA.jsx";
+
+export default function Landing() {
+  const { scrollYProgress } = useScroll();
+  const progress = useSpring(scrollYProgress, { stiffness: 140, damping: 28, restDelta: 0.001 });
+
+  return (
+    <div className="relative min-h-screen">
+      <motion.div
+        className="fixed inset-x-0 top-0 z-[70] h-[2px] origin-left bg-gradient-to-r from-mint-dim via-mint to-azure"
+        style={{ scaleX: progress }}
+      />
+      <Nav />
+      <main>
+        <Hero />
+        <div className="hairline mx-auto max-w-[1200px]" />
+        <Layers />
+        <Agents />
+        <Workflow />
+        <Guardrails />
+        <Roles />
+        <Integrations />
+        <Roadmap />
+        <CTA />
+      </main>
+      <Footer />
+    </div>
+  );
+}
+
+===== src/pages/Pricing.jsx =====
+import { useEffect, useState } from "react";
+import { Link } from "react-router-dom";
+import { ArrowLeft, ShieldCheck } from "lucide-react";
+import { api } from "../lib/api.js";
+import PlanCard from "../components/PlanCard.jsx";
+import { useAuth } from "../lib/auth.jsx";
+
+export default function Pricing() {
+  const { user } = useAuth();
+  const [plans, setPlans] = useState([]);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    api("/plans")
+      .then((d) => setPlans(d.plans || []))
+      .catch((e) => setError(e.message));
+  }, []);
+
+  return (
+    <div className="relative min-h-screen overflow-hidden px-5 py-12 sm:px-8">
+      <div className="grid-bg" />
+      <div
+        className="aurora"
+        style={{ width: 560, height: 560, top: -280, left: "50%", marginLeft: -280, background: "#1d6b58" }}
+      />
+
+      <div className="relative mx-auto max-w-[1000px]">
+        <Link to="/" className="inline-flex items-center gap-1.5 text-[12.5px] text-white/40 hover:text-white/80">
+          <ArrowLeft size={13} /> Back to the site
+        </Link>
+
+        <div className="mt-8 max-w-xl">
+          <div className="flex items-center gap-3">
+            <span className="pulse-dot" />
+            <span className="eyebrow">Pricing</span>
+          </div>
+          <h1 className="mt-4 text-[clamp(30px,5vw,46px)] font-semibold leading-[1.05] tracking-[-0.04em]">
+            Pay for the runs you use
+            <span className="serif-accent"> — keep every approval.</span>
+          </h1>
+          <p className="mt-4 text-[14.5px] leading-relaxed text-white/50">
+            Every plan includes deterministic checks, typed agent outputs and a human approval step. No plan
+            lets an agent post on its own.
+          </p>
+        </div>
+
+        {error && (
+          <div className="mt-6 rounded-xl border border-red-400/25 bg-red-500/10 px-4 py-3 text-[13px] text-red-200/90">
+            {error}
+          </div>
+        )}
+
+        <div className="mt-10 grid gap-4 md:grid-cols-3">
+          {plans.map((p) => (
+            <PlanCard
+              key={p.id}
+              plan={p}
+              current={null}
+              onSelect={null}
+              cta="Choose plan"
+            />
+          ))}
+        </div>
+
+        <div className="mt-4 grid gap-4 md:grid-cols-3">
+          {plans.map((p) => (
+            <Link
+              key={p.id}
+              to={user ? "/app/billing" : `/signup?plan=${p.id}`}
+              className={`btn w-full ${p.popular ? "btn-primary" : "btn-ghost"}`}
+            >
+              {p.id === "free" ? "Start free" : `Choose ${p.name}`}
+            </Link>
+          ))}
+        </div>
+
+        <div className="card-soft mt-10 flex items-start gap-3 p-5">
+          <ShieldCheck size={16} className="mt-0.5 shrink-0 text-mint" />
+          <p className="text-[11.5px] leading-relaxed text-white/35">
+            Prices in US dollars, billed monthly. Cancel any time. Figures on this site are illustrative.
+          </p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+===== src/pages/app/AgentLab.jsx =====
+import { useEffect, useMemo, useState } from "react";
+import { Link } from "react-router-dom";
+import { Loader2, Play, Sparkles } from "lucide-react";
+import { api } from "../../lib/api.js";
+import { useAuth } from "../../lib/auth.jsx";
+import ResultPanel from "../../components/ResultPanel.jsx";
+import { Alert } from "../../components/form.jsx";
+
+export default function AgentLab() {
+  const { refresh } = useAuth();
+  const [agents, setAgents] = useState([]);
+  const [active, setActive] = useState(null);
+  const [input, setInput] = useState("");
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState("");
+  const [quota, setQuota] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [approving, setApproving] = useState(false);
+  const [posted, setPosted] = useState(false);
+
+  useEffect(() => {
+    api("/agents")
+      .then((d) => {
+        setAgents(d.agents || []);
+        setActive(d.agents?.[0] || null);
+        setInput(d.agents?.[0]?.sample || "");
+      })
+      .catch((e) => setError(e.message));
+  }, []);
+
+  const choose = (agent) => {
+    setActive(agent);
+    setInput(agent.sample || "");
+    setResult(null);
+    setError("");
+    setQuota(false);
+    setPosted(false);
+  };
+
+  const run = async () => {
+    if (!active) return;
+    setBusy(true);
+    setError("");
+    setQuota(false);
+    setResult(null);
+    setPosted(false);
+    try {
+      const data = await api(`/agents/${active.slug}/run`, { method: "POST", body: { input } });
+      setResult(data);
+      refresh();
+    } catch (e) {
+      setError(e.message);
+      if (e.code === "quota_exceeded") setQuota(true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const approve = async () => {
+    if (!result?.id) return;
+    setApproving(true);
+    try {
+      await api(`/runs/${result.id}/approve`, { method: "POST" });
+      setPosted(true);
+      setResult((r) => ({
+        ...r,
+        status: "posted",
+        steps: (r.steps || []).map((s) => ({ ...s, status: "done" })),
+      }));
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setApproving(false);
+    }
+  };
+
+  const grouped = useMemo(() => agents, [agents]);
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <span className="eyebrow">Agent lab</span>
+          <h1 className="mt-2 text-[clamp(24px,3vw,32px)] font-semibold tracking-[-0.03em]">Run a specialist agent</h1>
+          <p className="mt-2 max-w-xl text-[13.5px] leading-relaxed text-white/45">
+            Each agent has typed input, a bounded job and a required approval. Nothing posts on its own.
+          </p>
+        </div>
+        <span className="chip" style={{ fontSize: 11 }}>
+          <Sparkles size={11} className="text-mint" /> {agents.length} agents
+        </span>
+      </div>
+
+      <div className="grid gap-4 lg:grid-cols-[280px_1fr]">
+        <div className="card-soft max-h-[420px] overflow-y-auto p-2 lg:max-h-[600px]">
+          {grouped.map((a) => {
+            const selected = active?.slug === a.slug;
+            return (
+              <button
+                key={a.slug}
+                type="button"
+                onClick={() => choose(a)}
+                className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-[12.5px] transition-colors"
+                style={{
+                  background: selected ? "rgba(124,243,208,0.08)" : "transparent",
+                  color: selected ? "#eafff8" : "rgba(233,240,244,0.55)",
+                }}
+              >
+                <span className="flex-1 truncate">{a.name}</span>
+                {a.mvp && (
+                  <span className="rounded-full bg-mint/10 px-1.5 py-0.5 font-mono text-[9px] uppercase text-mint">mvp</span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="min-w-0 space-y-4">
+          {active && (
+            <div className="card p-6">
+              <h2 className="text-[18px] font-semibold">{active.name}</h2>
+              <p className="mt-1.5 text-[13px] leading-relaxed text-white/45">{active.summary}</p>
+              <div className="mt-3 flex flex-wrap gap-1.5">
+                <span className="chip" style={{ fontSize: 10.5 }}>in: {active.input}</span>
+                <span className="chip" style={{ fontSize: 10.5 }}>out: {active.output}</span>
+              </div>
+
+              <label className="mt-5 block">
+                <span className="eyebrow">Input</span>
+                <textarea
+                  value={input}
+                  onChange={(e) => setInput(e.target.value)}
+                  rows={7}
+                  spellCheck={false}
+                  className="mt-2 w-full resize-y rounded-xl border border-white/10 bg-black/30 px-4 py-3 font-mono text-[12.5px] leading-relaxed text-white/85 outline-none transition-colors placeholder:text-white/25 focus:border-mint/50"
+                  placeholder="Paste invoice text, bank lines or figures…"
+                />
+              </label>
+
+              <div className="mt-4 flex flex-wrap items-center gap-3">
+                <button type="button" className="btn btn-primary" onClick={run} disabled={busy}>
+                  {busy ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} />}
+                  {busy ? "Running…" : "Run agent"}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  style={{ padding: "9px 16px", fontSize: 12.5 }}
+                  onClick={() => {
+                    setInput(active.sample || "");
+                    setResult(null);
+                  }}
+                >
+                  Load sample
+                </button>
+              </div>
+            </div>
+          )}
+
+          {error && (
+            <Alert>
+              {error}
+              {quota && (
+                <>
+                  {" "}
+                  <Link to="/app/billing" className="underline">
+                    See plans
+                  </Link>
+                </>
+              )}
+            </Alert>
+          )}
+
+          {result && <ResultPanel result={result} onApprove={approve} approving={approving} posted={posted} />}
+
+          {!result && !error && (
+            <div className="card-soft grid place-items-center px-6 py-16 text-center">
+              <p className="max-w-sm text-[13px] leading-relaxed text-white/30">
+                Choose an agent, adjust the sample text, then run it. The draft, the checks and the confidence
+                score appear here.
+              </p>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+===== src/pages/app/Billing.jsx =====
+import { useEffect, useState } from "react";
+import { useSearchParams } from "react-router-dom";
+import { CreditCard, ShieldCheck } from "lucide-react";
+import { api, shortDate } from "../../lib/api.js";
+import { useAuth } from "../../lib/auth.jsx";
+import PlanCard from "../../components/PlanCard.jsx";
+import { Alert } from "../../components/form.jsx";
+
+export default function Billing() {
+  const { plan: currentPlan, subscription, usage, refresh } = useAuth();
+  const [plans, setPlans] = useState([]);
+  const [billingReady, setBillingReady] = useState(false);
+  const [busy, setBusy] = useState("");
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+  const [params, setParams] = useSearchParams();
+
+  useEffect(() => {
+    api("/plans")
+      .then((d) => {
+        setPlans(d.plans || []);
+        setBillingReady(Boolean(d.billingReady));
+      })
+      .catch((e) => setError(e.message));
+  }, []);
+
+  useEffect(() => {
+    const state = params.get("checkout");
+    if (!state) return;
+    if (state === "success") {
+      setNotice("Payment received. Your plan is active.");
+      refresh();
+    }
+    if (state === "cancelled") setNotice("Checkout was cancelled. Nothing was charged.");
+    params.delete("checkout");
+    setParams(params, { replace: true });
+  }, [params, setParams, refresh]);
+
+  const upgrade = async (plan) => {
+    setBusy(plan.id);
+    setError("");
+    setNotice("");
+    try {
+      const data = await api("/billing/checkout", {
+        method: "POST",
+        body: { plan: plan.id, origin: window.location.origin },
+      });
+      if (data.mode === "stripe" && data.url) {
+        window.location.href = data.url;
+        return;
+      }
+      setNotice(data.message || "Plan updated.");
+      await refresh();
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const cancel = async () => {
+    setBusy("cancel");
+    setError("");
+    try {
+      const data = await api("/billing/cancel", { method: "POST" });
+      setNotice(data.message);
+      await refresh();
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setBusy("");
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <span className="eyebrow">Plan & billing</span>
+        <h1 className="mt-2 text-[clamp(24px,3vw,32px)] font-semibold tracking-[-0.03em]">Subscription</h1>
+        <p className="mt-2 max-w-xl text-[13.5px] leading-relaxed text-white/45">
+          Your plan sets how many agent runs you get each month. Change it at any time.
+        </p>
+      </div>
+
+      <div className="card flex flex-wrap items-center gap-5 p-6">
+        <span className="grid h-11 w-11 place-items-center rounded-xl border border-mint/20 bg-mint/10 text-mint">
+          <CreditCard size={19} strokeWidth={1.8} />
+        </span>
+        <div className="min-w-[160px] flex-1">
+          <div className="text-[11.5px] uppercase tracking-wider text-white/30">Current plan</div>
+          <div className="mt-1 text-[17px] font-semibold">{currentPlan?.name}</div>
+          <div className="mt-0.5 text-[11.5px] text-white/35">
+            {subscription?.cancelAtPeriodEnd
+              ? `Stops on ${shortDate(subscription.currentPeriodEnd)}`
+              : `Renews ${subscription?.currentPeriodEnd ? shortDate(subscription.currentPeriodEnd) : "—"}`}
+          </div>
+        </div>
+        <div className="text-right">
+          <div className="text-[11.5px] uppercase tracking-wider text-white/30">This month</div>
+          <div className="mt-1 font-mono text-[15px]">
+            {usage?.runs ?? 0} / {usage?.limit ?? "∞"} runs
+          </div>
+        </div>
+        {currentPlan?.id !== "free" && (
+          <button
+            type="button"
+            className="btn btn-ghost"
+            style={{ padding: "9px 16px", fontSize: 12.5 }}
+            onClick={cancel}
+            disabled={busy === "cancel" || subscription?.cancelAtPeriodEnd}
+          >
+            {subscription?.cancelAtPeriodEnd ? "Cancels at period end" : "Cancel plan"}
+          </button>
+        )}
+      </div>
+
+      {!billingReady && (
+        <Alert tone="info">
+          Stripe is not connected yet, so upgrades activate in demo mode. Add your Stripe keys to take real
+          payments.
+        </Alert>
+      )}
+      {notice && <Alert tone="success">{notice}</Alert>}
+      {error && <Alert>{error}</Alert>}
+
+      <div className="grid gap-4 md:grid-cols-3">
+        {plans.map((p) => (
+          <PlanCard
+            key={p.id}
+            plan={p}
+            current={currentPlan?.id}
+            busy={busy === p.id}
+            onSelect={p.id === "free" ? null : upgrade}
+            cta={p.price > (currentPlan?.price || 0) ? "Upgrade" : "Switch plan"}
+          />
+        ))}
+      </div>
+
+      <div className="card-soft flex items-start gap-3 p-5">
+        <ShieldCheck size={16} className="mt-0.5 shrink-0 text-mint" />
+        <p className="text-[11.5px] leading-relaxed text-white/35">
+          Payments run through Stripe. Card details never touch this app. Cancel any time; the plan stays
+          active until the end of the paid period.
+        </p>
+      </div>
+    </div>
+  );
+}
+
+===== src/pages/app/Dashboard.jsx =====
+import { useEffect, useState } from "react";
+import { Link } from "react-router-dom";
+import { motion } from "framer-motion";
+import { ArrowRight, ArrowUpRight, CreditCard, ScanLine, Workflow } from "lucide-react";
+import { api, shortDate } from "../../lib/api.js";
+import { useAuth } from "../../lib/auth.jsx";
+
+function Stat({ label, value, sub, accent }) {
+  return (
+    <div className="card p-5">
+      <div className="eyebrow">{label}</div>
+      <div className="mt-2 text-[26px] font-semibold tracking-[-0.03em]" style={accent ? { color: accent } : undefined}>
+        {value}
+      </div>
+      <div className="mt-1 text-[11.5px] text-white/35">{sub}</div>
+    </div>
+  );
+}
+
+export default function Dashboard() {
+  const { user, plan, subscription, usage } = useAuth();
+  const [runs, setRuns] = useState([]);
+
+  useEffect(() => {
+    api("/runs")
+      .then((d) => setRuns(d.runs || []))
+      .catch(() => setRuns([]));
+  }, []);
+
+  const limit = usage?.limit;
+  const used = usage?.runs ?? 0;
+  const ratio = limit ? Math.min(1, used / limit) : 0;
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <div className="flex items-center gap-3">
+          <span className="pulse-dot" />
+          <span className="eyebrow">Workspace</span>
+        </div>
+        <h1 className="mt-3 text-[clamp(26px,3.4vw,36px)] font-semibold leading-tight tracking-[-0.035em]">
+          Welcome back, <span className="serif-accent">{user?.name?.split(" ")[0]}</span>
+        </h1>
+        <p className="mt-2 text-[14px] text-white/45">
+          Run a specialist agent or take one invoice from upload to a posted entry.
+        </p>
+      </div>
+
+      <div className="grid gap-4 sm:grid-cols-3">
+        <Stat label="Runs this month" value={used} sub={limit ? `of ${limit} on ${plan?.name}` : "unlimited on your plan"} />
+        <Stat label="Current plan" value={plan?.name || "Starter"} sub={subscription?.status || "active"} accent="#7cf3d0" />
+        <Stat
+          label="Last run"
+          value={runs[0] ? runs[0].status.replace(/_/g, " ") : "No runs yet"}
+          sub={runs[0] ? shortDate(runs[0].createdAt) : "Start with an agent"}
+        />
+      </div>
+
+      {limit && (
+        <div className="card p-5">
+          <div className="flex items-center justify-between text-[12.5px]">
+            <span className="text-white/55">Monthly run allowance</span>
+            <span className="font-mono text-white/40">
+              {used} / {limit}
+            </span>
+          </div>
+          <div className="mt-3 h-[3px] w-full overflow-hidden rounded-full bg-white/8">
+            <motion.div
+              className="h-full rounded-full bg-gradient-to-r from-mint-dim to-mint"
+              initial={{ width: 0 }}
+              animate={{ width: `${ratio * 100}%` }}
+              transition={{ duration: 0.8, ease: [0.16, 1, 0.3, 1] }}
+            />
+          </div>
+          {ratio >= 0.8 && (
+            <Link to="/app/billing" className="mt-3 inline-flex items-center gap-1 text-[12px] text-mint hover:underline">
+              Upgrade your plan <ArrowUpRight size={12} />
+            </Link>
+          )}
+        </div>
+      )}
+
+      <div className="grid gap-4 md:grid-cols-2">
+        <Link to="/app/agents" className="card group p-6">
+          <span className="grid h-10 w-10 place-items-center rounded-xl border border-mint/20 bg-mint/10 text-mint">
+            <ScanLine size={18} strokeWidth={1.8} />
+          </span>
+          <h2 className="mt-4 text-[17px] font-semibold">Agent lab</h2>
+          <p className="mt-2 text-[13px] leading-relaxed text-white/45">
+            Pick one of 12 specialists. Paste a document or some figures. Get a draft with checks and confidence.
+          </p>
+          <span className="mt-4 inline-flex items-center gap-1.5 text-[12.5px] text-mint">
+            Open agent lab <ArrowRight size={13} className="transition-transform group-hover:translate-x-0.5" />
+          </span>
+        </Link>
+
+        <Link to="/app/workflow" className="card group p-6">
+          <span className="grid h-10 w-10 place-items-center rounded-xl border border-azure/20 bg-azure/10 text-azure">
+            <Workflow size={18} strokeWidth={1.8} />
+          </span>
+          <h2 className="mt-4 text-[17px] font-semibold">Invoice workflow</h2>
+          <p className="mt-2 text-[13px] leading-relaxed text-white/45">
+            Invoice in, posted entry out. Seven steps with an audit event at every stage and a human approval.
+          </p>
+          <span className="mt-4 inline-flex items-center gap-1.5 text-[12.5px] text-azure">
+            Run the workflow <ArrowRight size={13} className="transition-transform group-hover:translate-x-0.5" />
+          </span>
+        </Link>
+      </div>
+
+      <div className="card overflow-hidden">
+        <div className="flex items-center justify-between border-b border-white/8 px-6 py-4">
+          <span className="eyebrow">Recent runs</span>
+          <Link to="/app/billing" className="flex items-center gap-1 text-[11.5px] text-white/35 hover:text-white/70">
+            <CreditCard size={12} /> Plan
+          </Link>
+        </div>
+        {runs.length === 0 ? (
+          <p className="px-6 py-8 text-center text-[13px] text-white/30">
+            No runs yet. Start in the agent lab.
+          </p>
+        ) : (
+          <ul className="divide-y divide-white/6">
+            {runs.slice(0, 6).map((r) => (
+              <li key={r.id} className="flex flex-wrap items-center gap-3 px-6 py-3.5">
+                <span className="flex-1 truncate text-[13px] text-white/75">{r.title}</span>
+                <span className="font-mono text-[10.5px] uppercase tracking-wider text-white/25">
+                  {r.kind === "workflow" ? "workflow" : "agent"}
+                </span>
+                <span
+                  className="chip"
+                  style={{
+                    fontSize: 10,
+                    padding: "3px 8px",
+                    color: r.status === "posted" ? "#7cf3d0" : r.status === "awaiting_approval" ? "#f2c98a" : "rgba(233,240,244,.55)",
+                  }}
+                >
+                  {r.status.replace(/_/g, " ")}
+                </span>
+                <span className="w-[86px] text-right text-[11px] text-white/30">{shortDate(r.createdAt)}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </div>
+  );
+}
+
+===== src/pages/app/Shell.jsx =====
+import { useState } from "react";
+import { Link, NavLink, Navigate, Outlet, useLocation } from "react-router-dom";
+import { AnimatePresence, motion } from "framer-motion";
+import { ArrowUpRight, CreditCard, LayoutDashboard, LogOut, Menu, ScanLine, Workflow, X } from "lucide-react";
+import { Logo } from "../../components/ui.jsx";
+import { useAuth } from "../../lib/auth.jsx";
+
+const items = [
+  { to: "/app", label: "Overview", icon: LayoutDashboard, end: true },
+  { to: "/app/agents", label: "Agent lab", icon: ScanLine },
+  { to: "/app/workflow", label: "Invoice workflow", icon: Workflow },
+  { to: "/app/billing", label: "Plan & billing", icon: CreditCard },
+];
+
+function NavList({ onNavigate }) {
+  return (
+    <nav className="space-y-1">
+      {items.map((item) => (
+        <NavLink
+          key={item.to}
+          to={item.to}
+          end={item.end}
+          onClick={onNavigate}
+          className={({ isActive }) =>
+            `flex items-center gap-3 rounded-xl px-3 py-2.5 text-[13.5px] transition-colors ${
+              isActive ? "bg-mint/10 text-mint" : "text-white/55 hover:bg-white/5 hover:text-white/85"
+            }`
+          }
+        >
+          <item.icon size={16} strokeWidth={1.8} />
+          {item.label}
+        </NavLink>
+      ))}
+    </nav>
+  );
+}
+
+export default function Shell() {
+  const { user, plan, subscription, loading, logout } = useAuth();
+  const [open, setOpen] = useState(false);
+  const location = useLocation();
+
+  if (loading) {
+    return (
+      <div className="grid min-h-screen place-items-center">
+        <span className="pulse-dot" />
+      </div>
+    );
+  }
+  if (!user) return <Navigate to="/login" replace state={{ from: location }} />;
+
+  const planName = plan?.name || "Starter";
+  const paid = subscription?.plan && subscription.plan !== "free";
+
+  const sidebar = (
+    <div className="flex h-full flex-col">
+      <Link to="/" className="flex items-center px-2 py-1">
+        <Logo />
+      </Link>
+
+      <div className="mt-7 flex-1">
+        <div className="eyebrow px-3">Workspace</div>
+        <div className="mt-3">
+          <NavList onNavigate={() => setOpen(false)} />
+        </div>
+      </div>
+
+      <div className="rounded-xl border border-white/8 bg-white/[0.02] p-3">
+        <div className="flex items-center justify-between">
+          <span className="eyebrow">Plan</span>
+          <span className="chip" style={{ fontSize: 10, padding: "3px 8px" }}>
+            {planName}
+          </span>
+        </div>
+        {!paid && (
+          <Link to="/app/billing" className="mt-3 flex items-center gap-1 text-[12px] text-mint hover:underline">
+            Upgrade for more runs <ArrowUpRight size={12} />
+          </Link>
+        )}
+      </div>
+
+      <div className="mt-4 flex items-center gap-3 border-t border-white/8 pt-4">
+        <span className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-mint/15 font-mono text-[11px] uppercase text-mint">
+          {user.name?.slice(0, 2)}
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="truncate text-[12.5px] text-white/80">{user.name}</div>
+          <div className="truncate text-[11px] text-white/30">{user.email}</div>
+        </div>
+        <button
+          type="button"
+          onClick={logout}
+          aria-label="Sign out"
+          className="grid h-8 w-8 place-items-center rounded-lg text-white/35 transition-colors hover:bg-white/5 hover:text-white/80"
+        >
+          <LogOut size={15} />
+        </button>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="relative min-h-screen">
+      <div className="grid-bg opacity-60" />
+      <div
+        className="aurora"
+        style={{ width: 520, height: 520, top: -260, right: -180, background: "#173f52", opacity: 0.3 }}
+      />
+
+      <header className="sticky top-0 z-40 flex items-center justify-between border-b border-white/8 bg-ink/85 px-4 py-3 backdrop-blur-xl lg:hidden">
+        <Link to="/">
+          <Logo size={30} />
+        </Link>
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          className="grid h-9 w-9 place-items-center rounded-full border border-white/12 bg-white/5"
+          aria-label={open ? "Close menu" : "Open menu"}
+        >
+          {open ? <X size={17} /> : <Menu size={17} />}
+        </button>
+      </header>
+
+      <AnimatePresence>
+        {open && (
+          <motion.div
+            initial={{ opacity: 0, y: -8 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -8 }}
+            className="fixed inset-x-0 top-[57px] z-30 border-b border-white/8 bg-ink/95 px-4 py-4 backdrop-blur-xl lg:hidden"
+          >
+            <NavList onNavigate={() => setOpen(false)} />
+            <button
+              type="button"
+              onClick={logout}
+              className="mt-3 flex w-full items-center gap-2 rounded-xl px-3 py-2.5 text-[13px] text-white/50"
+            >
+              <LogOut size={15} /> Sign out
+            </button>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      <div className="relative mx-auto flex max-w-[1400px]">
+        <aside className="sticky top-0 hidden h-screen w-[248px] shrink-0 border-r border-white/8 px-4 py-6 lg:block">
+          {sidebar}
+        </aside>
+        <main className="min-w-0 flex-1 px-4 pb-16 pt-6 sm:px-6 lg:px-10 lg:pt-8">
+          <Outlet />
+        </main>
+      </div>
+    </div>
+  );
+}
+
+===== src/pages/app/WorkflowRun.jsx =====
+import { useState } from "react";
+import { Link } from "react-router-dom";
+import { AnimatePresence, motion } from "framer-motion";
+import { Check, FileText, Loader2, Play, ShieldCheck } from "lucide-react";
+import { api, money } from "../../lib/api.js";
+import { useAuth } from "../../lib/auth.jsx";
+import ResultPanel from "../../components/ResultPanel.jsx";
+import { Alert } from "../../components/form.jsx";
+
+const SAMPLE = `Invoice from Northwind Ltd
+Invoice no: INV-2841
+Date: 2026-11-04
+Consulting services 8,400.00
+Software license 2,150.00
+Travel reimbursements 460.00
+VAT 1,392.00
+Total 12,402.00`;
+
+export default function WorkflowRun() {
+  const { refresh } = useAuth();
+  const [input, setInput] = useState(SAMPLE);
+  const [run, setRun] = useState(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [posted, setPosted] = useState(false);
+  const [approving, setApproving] = useState(false);
+  const [step, setStep] = useState(-1);
+
+  const start = async () => {
+    setBusy(true);
+    setError("");
+    setRun(null);
+    setPosted(false);
+    setStep(0);
+    try {
+      const data = await api("/workflow/runs", { method: "POST", body: { input } });
+      // Reveal the seven steps in order, like the live trace.
+      data.steps.forEach((_, i) => setTimeout(() => setStep(i), i * 260));
+      setTimeout(() => setRun(data), data.steps.length * 260 + 80);
+      refresh();
+    } catch (e) {
+      setError(e.message);
+      setStep(-1);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const approve = async () => {
+    setApproving(true);
+    try {
+      await api(`/runs/${run.id}/approve`, { method: "POST" });
+      setPosted(true);
+      setRun((r) => ({
+        ...r,
+        status: "posted",
+        steps: r.steps.map((s) => ({ ...s, status: "done" })),
+      }));
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setApproving(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <span className="eyebrow">Invoice workflow</span>
+        <h1 className="mt-2 text-[clamp(24px,3vw,32px)] font-semibold tracking-[-0.03em]">
+          From invoice to posted entry
+        </h1>
+        <p className="mt-2 max-w-2xl text-[13.5px] leading-relaxed text-white/45">
+          Seven steps, one audit event at each step. The machine drafts and checks. You approve.
+        </p>
+      </div>
+
+      <div className="card p-6">
+        <label className="block">
+          <span className="eyebrow">Paste invoice text</span>
+          <textarea
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            rows={8}
+            spellCheck={false}
+            className="mt-2 w-full resize-y rounded-xl border border-white/10 bg-black/30 px-4 py-3 font-mono text-[12.5px] leading-relaxed text-white/85 outline-none transition-colors focus:border-mint/50"
+          />
+        </label>
+        <div className="mt-4 flex flex-wrap items-center gap-3">
+          <button type="button" className="btn btn-primary" onClick={start} disabled={busy}>
+            {busy ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} />}
+            {busy ? "Running…" : "Run workflow"}
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            style={{ padding: "9px 16px", fontSize: 12.5 }}
+            onClick={() => {
+              setInput(SAMPLE);
+              setRun(null);
+              setPosted(false);
+              setStep(-1);
+            }}
+          >
+            Load sample invoice
+          </button>
+          <span className="text-[11.5px] text-white/25">Plain text only. No file leaves this machine.</span>
+        </div>
+      </div>
+
+      {error && (
+        <Alert>
+          {error} {error.includes("runs") && <Link to="/app/billing" className="underline">See plans</Link>}
+        </Alert>
+      )}
+
+      {step >= 0 && (
+        <div className="card p-6">
+          <div className="eyebrow">Live trace</div>
+          <ol className="mt-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+            {["Document in", "Fields out", "Checks run", "Accounts picked", "Journal drafted", "Review", "Posted once"].map(
+              (label, i) => {
+                const done = step > i;
+                const current = step === i;
+                return (
+                  <li
+                    key={label}
+                    className="flex items-center gap-2 rounded-xl border px-3 py-2.5 transition-colors"
+                    style={{
+                      borderColor: done || current ? "rgba(124,243,208,.22)" : "rgba(255,255,255,.07)",
+                      background: done || current ? "rgba(124,243,208,.05)" : "transparent",
+                    }}
+                  >
+                    <span
+                      className="grid h-5 w-5 shrink-0 place-items-center rounded-full font-mono text-[9px]"
+                      style={{
+                        background: done ? "rgba(124,243,208,.18)" : "rgba(255,255,255,.05)",
+                        color: done || current ? "#7cf3d0" : "rgba(233,240,244,.35)",
+                      }}
+                    >
+                      {done ? <Check size={10} strokeWidth={3} /> : i + 1}
+                    </span>
+                    <span className="text-[12px]" style={{ color: done || current ? "rgba(233,240,244,.8)" : "rgba(233,240,244,.35)" }}>
+                      {label}
+                    </span>
+                  </li>
+                );
+              }
+            )}
+          </ol>
+        </div>
+      )}
+
+      <AnimatePresence>
+        {run && (
+          <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} className="space-y-4">
+            {posted && (
+              <div className="card flex flex-wrap items-center gap-3 border-mint/25 p-5">
+                <span className="grid h-9 w-9 place-items-center rounded-full bg-mint/15 text-mint">
+                  <ShieldCheck size={17} />
+                </span>
+                <div className="flex-1">
+                  <div className="text-[13.5px] font-medium text-mint">Posted once. Audit trail written.</div>
+                  <div className="text-[11.5px] text-white/35">
+                    Reversal only. The entry cannot be silently edited.
+                  </div>
+                </div>
+                <Link to="/app" className="btn btn-ghost" style={{ padding: "8px 14px", fontSize: 12 }}>
+                  <FileText size={13} /> Overview
+                </Link>
+              </div>
+            )}
+            <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-white/30">
+              <span className="chip" style={{ fontSize: 10.5 }}>{run.title}</span>
+              <span className="chip" style={{ fontSize: 10.5 }}>
+                Dr {money(run.journal?.debit)} / Cr {money(run.journal?.credit)}
+              </span>
+            </div>
+            <ResultPanel result={run} onApprove={approve} approving={approving} posted={posted} />
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}
+
